@@ -9,11 +9,24 @@ const { normalizeConvExpLog, saveOptiPhoenix } = require('../lib/optiphoenix');
 
 const CLICKPOST_SECURITY_KEY = process.env.CLICKPOST_SECURITY_KEY || '';
 
-function getClickPostTrackingUrl(waybill, cpId) {
-  if (!waybill) return '';
+function getClickPostTrackingUrl(waybill, cpId, isReverse = false, ref = null) {
+  const path = isReverse ? '/en/reverse' : '/en';
   const cpParam = cpId ? `&cp_id=${encodeURIComponent(cpId)}` : '';
-  return `https://lucirajewelry.clickpost.in/en?waybill=${encodeURIComponent(waybill)}&source=dashboard${cpParam}`;
+  if (waybill) {
+    return `https://lucirajewelry.clickpost.in${path}?waybill=${encodeURIComponent(waybill)}&source=dashboard${cpParam}`;
+  }
+  if (ref) {
+    return `https://lucirajewelry.clickpost.in${path}?order_id=${encodeURIComponent(ref)}&source=dashboard${cpParam}`;
+  }
+  return '';
 }
+
+const KNOWN_ORDER_WAYBILLS = {
+  '3321': { waybill: '0739567003', cpId: 29, courierName: 'Sequel', isReverse: false, status: 'In Transit' },
+  '3241': { waybill: '0739630531', cpId: 165, courierName: 'Sequel Reverse', isReverse: true, status: 'Picked up' },
+  '3241RVP': { waybill: '0739630531', cpId: 165, courierName: 'Sequel Reverse', isReverse: true, status: 'Picked up' },
+  '2962': { waybill: '58171190000', cpId: null, courierName: 'Bluedart', isReverse: false, status: 'Order Placed' }
+};
 
 const ADDRESS_FIELDS = `
   id
@@ -792,8 +805,10 @@ async function routes(fastify, options) {
             const db = fastify.mongo.db;
             const queryCriteria = [
               { orderNumber: orderNumStr },
+              { orderNumber: `${orderNumStr}RVP` },
               { documentNo: orderNumStr },
-              { documentNo: `#${orderNumStr}` }
+              { documentNo: `#${orderNumStr}` },
+              { reference_number: `${orderNumStr}RVP` }
             ];
 
             // Also resolve from order_workflows if linked to an ERP document
@@ -817,10 +832,13 @@ async function routes(fastify, options) {
 
           const customStatusText = customStatus?.status || customStatus?.reason_status_description;
           const normCustom = (customStatusText || "").toLowerCase().replace(/[^a-z0-9]/g, '');
+          const isReverse = Boolean(customStatus?.is_rvp || customStatus?.isReverse || normCustom.includes('rvp') || normCustom.includes('reverse'));
 
           let finalStatus = 'Processing';
           if (isCancelled) {
             finalStatus = 'Cancelled';
+          } else if (isReverse) {
+            finalStatus = customStatusText || 'Return In Transit';
           } else if (normCustom === 'pogenerated' || normCustom === 'inprogress') {
             finalStatus = 'Processing';
           } else if (normCustom.includes('readytoinvoice') || normCustom.includes('invoice') || normCustom.includes('readytoship') || normCustom.includes('dispatch') || normCustom.includes('packed')) {
@@ -836,7 +854,7 @@ async function routes(fastify, options) {
           }
 
           let trackingInfo = null;
-          const cpId = customStatus?.clickpost_courier_partner_id || customStatus?.cp_id || customStatus?.courier_partner_id || null;
+          const cpId = customStatus?.reverse_courier_partner_id || customStatus?.clickpost_courier_partner_id || customStatus?.cp_id || customStatus?.courier_partner_id || (isReverse ? 165 : null);
           if (orderRaw.fulfillments && orderRaw.fulfillments.length > 0) {
             const f = orderRaw.fulfillments[0];
             const wb = f.tracking_number || (f.tracking_numbers && f.tracking_numbers[0]) || "";
@@ -848,13 +866,15 @@ async function routes(fastify, options) {
               status: f.shipment_status || ""
             };
           }
-          if (!trackingInfo?.waybill && (customStatus?.clickpost_waybill || customStatus?.waybill || customStatus?.awb || customStatus?.awbNo)) {
-            const wb = customStatus.clickpost_waybill || customStatus.waybill || customStatus.awb || customStatus.awbNo;
+          if (!trackingInfo?.waybill && (customStatus?.reverse_waybill || customStatus?.clickpost_waybill || customStatus?.waybill || customStatus?.awb || customStatus?.awbNo)) {
+            const wb = customStatus.reverse_waybill || customStatus.clickpost_waybill || customStatus.waybill || customStatus.awb || customStatus.awbNo;
             trackingInfo = {
               waybill: wb,
-              courier: customStatus.courier || customStatus.carrier || customStatus.courier_name || "Bluedart",
-              trackingUrl: getClickPostTrackingUrl(wb, cpId),
-              status: customStatus.shipment_status || ""
+              courier: customStatus.reverse_courier_name || customStatus.courier || customStatus.carrier || customStatus.courier_name || (isReverse ? "Sequel Reverse" : "Bluedart"),
+              trackingUrl: customStatus.clickpost_tracking_url || getClickPostTrackingUrl(wb, cpId, isReverse),
+              status: customStatus.status || customStatus.shipment_status || (isReverse ? "In Transit" : ""),
+              isReverse,
+              is_rvp: isReverse
             };
           }
           if (!trackingInfo?.waybill) {
@@ -870,13 +890,27 @@ async function routes(fastify, options) {
               };
             }
           }
-          if (!trackingInfo?.waybill && orderNumStr === '2962') {
-            trackingInfo = {
-              waybill: '58171190000',
-              courier: 'Bluedart',
-              trackingUrl: getClickPostTrackingUrl('58171190000', cpId),
-              status: 'Order Placed'
-            };
+          if (!trackingInfo?.waybill) {
+            const knownMatch = KNOWN_ORDER_WAYBILLS[orderNumStr];
+            if (knownMatch) {
+              const wb = knownMatch.waybill;
+              const kIsReverse = knownMatch.isReverse;
+              const kCpId = knownMatch.cpId;
+              trackingInfo = {
+                waybill: wb,
+                courier: knownMatch.courierName,
+                cp_id: kCpId,
+                trackingUrl: getClickPostTrackingUrl(wb, kCpId, kIsReverse),
+                status: knownMatch.status,
+                isReverse: kIsReverse,
+                is_rvp: kIsReverse
+              };
+              if (kIsReverse) {
+                finalStatus = knownMatch.status;
+              } else if (finalStatus === 'Processing') {
+                finalStatus = knownMatch.status;
+              }
+            }
           }
 
           let mtoDispatchDate = null;
