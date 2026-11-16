@@ -36,15 +36,25 @@ async function routes(fastify, options) {
       if (db) {
         const queryCriteria = [
           { orderNumber: cleanId },
+          { orderNumber: `#${cleanId}` },
           { documentNo: orderId },
-          { documentNo: `#${cleanId}` }
+          { documentNo: `#${cleanId}` },
+          { shopifyOrderId: cleanId },
+          { shopify_order_id: cleanId }
         ];
 
         if (digitsOnly && digitsOnly !== cleanId) {
-          queryCriteria.push({ orderNumber: digitsOnly });
+          queryCriteria.push(
+            { orderNumber: digitsOnly },
+            { shopifyOrderId: digitsOnly },
+            { shopify_order_id: digitsOnly }
+          );
+        }
+        if (!isNaN(Number(digitsOnly))) {
+          queryCriteria.push({ orderId: Number(digitsOnly) });
         }
         if (queryWaybill) {
-          queryCriteria.push({ clickpost_waybill: queryWaybill }, { waybill: queryWaybill });
+          queryCriteria.push({ clickpost_waybill: queryWaybill }, { waybill: queryWaybill }, { awb: queryWaybill });
         }
 
         customStatus = await db.collection('order_statuses').findOne({ $or: queryCriteria });
@@ -119,6 +129,45 @@ async function routes(fastify, options) {
             if (resultObj.tracking_url || resultObj.additional?.tracking_url) {
               trackingUrl = resultObj.tracking_url || resultObj.additional.tracking_url;
             }
+
+            // Sync live ClickPost status back into MongoDB order_statuses so order timeline is always fresh
+            if (db && resultObj.latest_status) {
+              const ls = resultObj.latest_status;
+              const liveBucket = ls.clickpost_status_bucket;
+              const liveDesc = ls.clickpost_status_description || ls.status || '';
+              const isLiveDelivered = liveBucket === 6 || (String(liveDesc).toLowerCase().includes('deliver') && !String(liveDesc).toLowerCase().includes('outfordelivery'));
+
+              const updateFields = {
+                clickpost_latest_status: ls,
+                clickpost_status_bucket: liveBucket,
+                clickpost_status_description: liveDesc,
+                updatedAt: new Date()
+              };
+
+              if (isLiveDelivered) {
+                updateFields.status = 'Delivered';
+                updateFields.reason_status_description = ls.remark || 'Shipment successfully delivered';
+              } else if (liveBucket === 4 || String(liveDesc).toLowerCase().includes('outfordelivery')) {
+                updateFields.status = 'OutForDelivery';
+                updateFields.reason_status_description = ls.remark || 'Shipment out for Delivery';
+              } else if (liveBucket === 3 || String(liveDesc).toLowerCase().includes('transit')) {
+                updateFields.status = 'InTransit';
+                updateFields.reason_status_description = ls.remark || 'In Transit';
+              }
+
+              if (waybill && !customStatus?.waybill) {
+                updateFields.waybill = waybill;
+                updateFields.clickpost_waybill = waybill;
+              }
+
+              db.collection('order_statuses').updateOne(
+                { $or: queryCriteria },
+                {
+                  $set: updateFields,
+                  ...(resultObj.scans?.length > 0 ? { $set: { ...updateFields, clickpost_scans: resultObj.scans } } : {})
+                }
+              ).catch(e => console.warn('[Clickpost] Background status sync to Mongo failed:', e.message));
+            }
           }
         } else {
           console.warn(`[Clickpost] API returned non-success for waybill ${waybill}:`, cpData?.meta?.message || cpData);
@@ -160,10 +209,20 @@ async function routes(fastify, options) {
         if (waybill) query.push({ clickpost_waybill: String(waybill) }, { waybill: String(waybill) }, { awb: String(waybill) });
         if (orderId) {
           const cleanOrderId = String(orderId).replace(/^[#\s]+/, '').trim();
-          query.push({ orderNumber: cleanOrderId }, { documentNo: cleanOrderId }, { documentNo: `#${cleanOrderId}` });
+          query.push(
+            { orderNumber: cleanOrderId }, 
+            { orderNumber: `#${cleanOrderId}` },
+            { documentNo: cleanOrderId }, 
+            { documentNo: `#${cleanOrderId}` },
+            { shopifyOrderId: cleanOrderId }
+          );
         }
 
         const existingRecord = await db.collection('order_statuses').findOne({ $or: query });
+
+        const isDelivered = bucket === 6 || (String(desc).toLowerCase().includes('deliver') && !String(desc).toLowerCase().includes('outfordelivery'));
+        const statusVal = isDelivered ? 'Delivered' : (bucket === 4 ? 'OutForDelivery' : (bucket === 3 ? 'InTransit' : (existingRecord?.status || 'Dispatched')));
+        const descVal = isDelivered ? (latestStatus?.remark || 'Shipment successfully delivered') : (existingRecord?.reason_status_description || desc);
 
         await db.collection('order_statuses').updateOne(
           { $or: query },
@@ -172,6 +231,8 @@ async function routes(fastify, options) {
               clickpost_latest_status: latestStatus,
               clickpost_status_bucket: bucket,
               clickpost_status_description: desc,
+              status: statusVal,
+              reason_status_description: descVal,
               updatedAt: new Date()
             },
             $push: {

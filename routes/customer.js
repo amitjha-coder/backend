@@ -877,13 +877,15 @@ async function routes(fastify, options) {
           let finalStatus = 'Processing';
           if (isCancelled) {
             finalStatus = 'Cancelled';
+          } else if (customStatus?.clickpost_status_bucket === 6 || customStatus?.status === 'Delivered' || (normCustom.includes('deliver') && !normCustom.includes('outfordelivery'))) {
+            finalStatus = 'Delivered';
           } else if (normCustom === 'pogenerated' || normCustom === 'inprogress') {
             finalStatus = 'Processing';
           } else if (normCustom.includes('readytoinvoice') || normCustom.includes('invoice') || normCustom.includes('readytoship') || normCustom.includes('dispatch') || normCustom.includes('packed')) {
             finalStatus = 'Dispatch';
-          } else if (normCustom.includes('outfordelivery') || normCustom.includes('outfordeliver')) {
+          } else if (customStatus?.clickpost_status_bucket === 4 || normCustom.includes('outfordelivery') || normCustom.includes('outfordeliver')) {
             finalStatus = 'Out For Delivery';
-          } else if (normCustom.includes('intransit') || normCustom === 'transit') {
+          } else if (customStatus?.clickpost_status_bucket === 3 || normCustom.includes('intransit') || normCustom === 'transit') {
             finalStatus = 'In Transit';
           } else if (customStatusText) {
             finalStatus = customStatusText;
