@@ -1,13 +1,5 @@
-const fs = require('fs');
 const path = require('path');
-
-// Load environment variables (.env first, then .env.local overrides if present)
-if (fs.existsSync(path.join(__dirname, '.env'))) {
-  require('dotenv').config({ path: path.join(__dirname, '.env') });
-}
-if (fs.existsSync(path.join(__dirname, '.env.local'))) {
-  require('dotenv').config({ path: path.join(__dirname, '.env.local'), override: true });
-}
+require('dotenv').config({ path: path.join(__dirname, '.env') });
 
 const { clearAllCache } = require('./lib/cache');
 const { warmStoreProductIds, warmCollectionIdOrders } = require('./lib/storeAvailability');
@@ -20,23 +12,10 @@ const { startOccasionCouponScheduler } = require('./lib/occasionCouponScheduler'
 const { getSkuIndex, attachSkuIndexStore, ensureSkuIndexIndexes, skuIndexStatus } = require('./lib/skuIndex');
 const { governorStats } = require('./lib/shopify');
 
-const isDev = process.env.NODE_ENV !== 'production';
-
 const fastify = require('fastify')({
-  routerOptions: {
-    ignoreTrailingSlash: true
-  },
+  ignoreTrailingSlash: true,
   pluginTimeout: 30000,
-  logger: isDev ? {
-    transport: {
-      target: 'pino-pretty',
-      options: {
-        colorize: true,
-        translateTime: 'HH:MM:ss Z',
-        ignore: 'pid,hostname'
-      }
-    }
-  } : true,
+  logger: true,
   bodyLimit: 10485760, // 10MB
   trustProxy: true
 });
@@ -91,23 +70,11 @@ fastify.get('/health', async () => {
 });
 
 // ======================
-// Request Logger & Error Handler
+// Request Logger
 // ======================
 
 fastify.addHook('onRequest', async (request) => {
   console.log(`▶ [${process.pid}] ${request.method} ${request.url}`);
-});
-
-fastify.setErrorHandler((error, request, reply) => {
-  console.error(`\n❌ [${request.method}] ${request.url} - Error: ${error.message}`);
-  if (error.stack) {
-    console.error(error.stack);
-  }
-  const statusCode = error.statusCode && error.statusCode >= 400 && error.statusCode < 600 ? error.statusCode : 500;
-  reply.status(statusCode).send({
-    error: error.message || 'Internal Server Error',
-    statusCode
-  });
 });
 
 // ======================
@@ -139,6 +106,7 @@ fastify.register(require('./routes/gemstone'), { prefix: '/api/gemstone' });
 fastify.register(require('./routes/productEvents'), { prefix: '/api/products' });
 fastify.register(require('./routes/tracking'), { prefix: '/api/track' });
 fastify.register(require('./routes/clickpost'), { prefix: '/api/clickpost' });
+fastify.register(require('./routes/dgrp'), { prefix: '/api/dgrp' });
 fastify.register(require('./routes/exhibition'), { prefix: '/api/exhibition' });
 
 // Global /api routes
