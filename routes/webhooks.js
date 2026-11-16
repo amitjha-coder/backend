@@ -363,8 +363,12 @@ async function routes(fastify, options) {
       if (normDesc === 'pogenerated' || normDesc === 'inprogress') {
         mappedStatus = 'Processing';
         mappedStage = 'PO Generated';
-      } else if (normDesc.includes('readytoinvoice') || normDesc.includes('invoice') || normDesc.includes('readytoship')) {
+      } else if (normDesc.includes('readytoship')) {
         mappedStatus = 'Dispatch';
+        mappedStage = 'Ready to Ship';
+      } else if (normDesc.includes('readytoinvoice') || normDesc.includes('invoice')) {
+        // Invoice is its own milestone, just before Dispatch.
+        mappedStatus = 'Invoice';
         mappedStage = 'Ready to Invoice';
       } else if (normDesc.includes('outfordelivery') || normDesc.includes('outfordeliver')) {
         mappedStatus = 'Out For Delivery';

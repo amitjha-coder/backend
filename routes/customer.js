@@ -6,6 +6,25 @@
 const { shopifyAdminFetch, shopifyStorefrontFetch, shopifyAdminRestFetch } = require('../lib/shopify');
 const returnsLib = require('../lib/returns');
 const { normalizeConvExpLog, saveOptiPhoenix } = require('../lib/optiphoenix');
+const { findInvoiceForOrder, findInvoicesForOrders, renderInvoicePdf, getOrderSpecs } = require('../lib/ornaverseInvoice');
+
+// ERP milestone → "Invoice" (just before Dispatch) or "Dispatch".
+// Checks the ERP's ORIGINAL text (reason_status_description) first, because
+// older order_statuses rows had "Ready to Invoice" collapsed into status
+// "Dispatch" by the order-status webhook.
+function mapErpInvoiceDispatchStage(customStatus) {
+  const norm = (v) => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const original = norm(customStatus?.reason_status_description || customStatus?.originalStatus);
+  const mapped = norm(customStatus?.status);
+  const isShipText = (s) => s.includes('readytoship') || s.includes('dispatch') || s.includes('packed') || s.includes('shipped');
+  if (original) {
+    if (isShipText(original)) return 'Dispatch';
+    if (original.includes('invoice')) return 'Invoice';
+  }
+  if (isShipText(mapped)) return 'Dispatch';
+  if (mapped.includes('invoice')) return 'Invoice';
+  return null;
+}
 
 const CLICKPOST_SECURITY_KEY = process.env.CLICKPOST_SECURITY_KEY || '';
 
@@ -629,8 +648,8 @@ async function routes(fastify, options) {
             return sortedItems[0];
           });
 
-          // Fetch product images for representative items
-          const productIds = [...new Set(representativeItems.map(item => item?.product_id).filter(id => id))];
+          // Fetch product images for every line item (the list shows stacked thumbnails)
+          const productIds = [...new Set(ordersRaw.flatMap(o => (o.line_items || []).map(item => item?.product_id)).filter(id => id))].slice(0, 250);
           let productImages = {};
           if (productIds.length > 0) {
             try {
@@ -665,6 +684,18 @@ async function routes(fastify, options) {
             console.warn("[Backend /customer/orders] Could not query custom order statuses:", dbErr.message);
           }
 
+          // OrnaVerse invoices for all listed orders in one batch call (non-fatal).
+          let invoicesByOrderId = new Map();
+          try {
+            invoicesByOrderId = await findInvoicesForOrders(ordersRaw.filter(o => !o.cancelled_at).map(o => o.id));
+          } catch (invErr) {
+            console.warn("[Backend /customer/orders] Invoice batch lookup failed (non-fatal):", invErr.message);
+          }
+
+          const isInsuranceItem = (item) =>
+            (item?.name || "").toLowerCase().includes('insurance') || String(item?.variant_id || "") === '47709366026458';
+          const propValue = (props, key) => (Array.isArray(props) ? props.find(p => (p.name || p.key) === key)?.value : props?.[key]) || null;
+
           const orders = ordersRaw.map((order, index) => {
             const repItem = representativeItems[index];
             const isCancelled = Boolean(order.cancelled_at);
@@ -673,6 +704,7 @@ async function routes(fastify, options) {
             const customStatusText = customStatus?.status || customStatus?.reason_status_description;
 
             const normCustom = (customStatusText || "").toLowerCase().replace(/[^a-z0-9]/g, '');
+            const invoiceDispatchStage = mapErpInvoiceDispatchStage(customStatus);
             let finalStatus = 'Processing';
             if (isCancelled) {
               finalStatus = 'Cancelled';
@@ -690,8 +722,8 @@ async function routes(fastify, options) {
               finalStatus = 'In Transit';
             } else if (normCustom === 'pogenerated' || normCustom === 'inprogress') {
               finalStatus = 'Processing';
-            } else if (normCustom.includes('readytoinvoice') || normCustom.includes('invoice') || normCustom.includes('readytoship') || normCustom.includes('dispatch') || normCustom.includes('packed')) {
-              finalStatus = 'Dispatch';
+            } else if (invoiceDispatchStage) {
+              finalStatus = invoiceDispatchStage;
             } else if (customStatusText) {
               finalStatus = customStatusText;
             }
@@ -708,6 +740,7 @@ async function routes(fastify, options) {
               status: finalStatus,
               customStatus: customStatus || null,
               reason_status_description: customStatusText || null,
+              erpStatus: customStatus?.reason_status_description || null,
               documentDate: customStatus?.documentDate || null,
               cancelledAt: order.cancelled_at || null,
               cancelReason: order.cancel_reason || null,
@@ -718,7 +751,28 @@ async function routes(fastify, options) {
                 currency: order.currency,
               }).format(order.total_price),
               product: repItem?.name || "Jewelry Item",
-              image: (repItem?.product_id && productImages[repItem.product_id]) ? productImages[repItem.product_id] : "/images/product/1.jpg"
+              image: propValue(repItem?.properties, '_byj_preview') || ((repItem?.product_id && productImages[repItem.product_id]) ? productImages[repItem.product_id] : "/images/product/1.jpg"),
+              // Customer-facing items (BYJ child lines and insurance excluded), most valuable first.
+              items: [...(order.line_items || [])]
+                .filter(item => !isInsuranceItem(item) && !propValue(item.properties, '_byj_parent') && !(propValue(item.properties, '_byj_group_id') && !propValue(item.properties, '_byj_preview')))
+                .sort((a, b) => parseFloat(b.price || 0) - parseFloat(a.price || 0))
+                .map(item => ({
+                  title: item.name,
+                  quantity: item.quantity,
+                  image: propValue(item.properties, '_byj_preview') || (item.product_id ? productImages[item.product_id] : null) || null,
+                })),
+              isInsured: (order.line_items || []).some(isInsuranceItem),
+              invoice: invoicesByOrderId.has(String(order.id))
+                ? { available: true, ...invoicesByOrderId.get(String(order.id)) }
+                : { available: false },
+              ...(() => {
+                // Same anchor as lib/returns deliveredAt() fallback: first successful fulfillment.
+                const f = (order.fulfillments || []).find(fl => fl.status === 'success' && fl.created_at);
+                if (!f || isCancelled || process.env.RETURN_WINDOW_FROM === 'delivered_only') return { deliveredAt: null, returnDeadline: null };
+                const deadline = new Date(f.created_at);
+                deadline.setDate(deadline.getDate() + returnsLib.RETURN_WINDOW_DAYS);
+                return { deliveredAt: f.created_at, returnDeadline: deadline.toISOString() };
+              })(),
             };
           });
 
@@ -844,6 +898,7 @@ async function routes(fastify, options) {
           const normCustom = (customStatusText || "").toLowerCase().replace(/[^a-z0-9]/g, '');
           const isReverse = Boolean(customStatus?.is_rvp || customStatus?.isReverse || normCustom.includes('rvp') || normCustom.includes('reverse'));
 
+          const invoiceDispatchStage = mapErpInvoiceDispatchStage(customStatus);
           let finalStatus = 'Processing';
           if (isCancelled) {
             finalStatus = 'Cancelled';
@@ -863,8 +918,8 @@ async function routes(fastify, options) {
             finalStatus = 'In Transit';
           } else if (normCustom === 'pogenerated' || normCustom === 'inprogress') {
             finalStatus = 'Processing';
-          } else if (normCustom.includes('readytoinvoice') || normCustom.includes('invoice') || normCustom.includes('readytoship') || normCustom.includes('dispatch') || normCustom.includes('packed')) {
-            finalStatus = 'Dispatch';
+          } else if (invoiceDispatchStage) {
+            finalStatus = invoiceDispatchStage;
           } else if (customStatusText) {
             finalStatus = customStatusText;
           }
@@ -906,6 +961,7 @@ async function routes(fastify, options) {
               };
             }
           }
+
           if (!trackingInfo?.waybill) {
             const knownMatch = KNOWN_ORDER_WAYBILLS[orderNumStr];
             if (knownMatch) {
@@ -928,6 +984,7 @@ async function routes(fastify, options) {
               }
             }
           }
+
 
           let mtoDispatchDate = null;
           let inStockDispatchDate = null;
@@ -976,11 +1033,35 @@ async function routes(fastify, options) {
               product_id: item.product_id,
               properties: props,
               shippingDate: itemShippingDate,
+              // Discount applied to this line (order-level discounts are allocated per line by Shopify).
+              discount: Math.round(((item.discount_allocations || []).reduce((s, d) => s + parseFloat(d.amount || 0), 0)
+                || parseFloat(item.total_discount || 0)) * 100) / 100,
               isInsurance
             };
           });
 
           const targetDispatchDate = mtoDispatchDate || inStockDispatchDate || null;
+
+          // OrnaVerse invoice (linked by external_order_id = Shopify order id).
+          // Non-fatal: the order page must still load if OrnaVerse is slow/down.
+          let invoice = { available: false };
+          let specs = null; // ordered vs delivered weights / diamonds per item
+          if (!isCancelled && orderRaw.id) {
+            let found = null;
+            try {
+              found = await findInvoiceForOrder(orderRaw.id, orderRaw.order_number);
+              if (found) {
+                invoice = { available: true, documentNo: found.documentNo, documentDate: found.documentDate };
+              }
+            } catch (invErr) {
+              console.warn("[Backend /customer/orders/:id] Invoice lookup failed (non-fatal):", invErr.message);
+            }
+            try {
+              specs = await getOrderSpecs(orderRaw.id, orderRaw.order_number, found);
+            } catch (specErr) {
+              console.warn("[Backend /customer/orders/:id] Specs lookup failed (non-fatal):", specErr.message);
+            }
+          }
 
           const order = {
             id: orderRaw.admin_graphql_api_id,
@@ -992,6 +1073,9 @@ async function routes(fastify, options) {
             status: finalStatus,
             customStatus: customStatus || null,
             reason_status_description: customStatusText || null,
+            erpStatus: customStatus?.reason_status_description || null,
+            invoice,
+            specs,
             documentDate: customStatus?.documentDate || null,
             statusHistory: customStatus?.history || [],
             fulfillmentStatus: orderRaw.fulfillment_status || (isCancelled ? 'CANCELLED' : 'UNFULFILLED'),
@@ -1009,6 +1093,15 @@ async function routes(fastify, options) {
               };
             }),
             financialStatus: orderRaw.financial_status || 'PENDING',
+            paymentMethods: (orderRaw.payment_gateway_names || []).filter(Boolean),
+            ...(() => {
+              // Same anchor as lib/returns deliveredAt() fallback: first successful fulfillment.
+              const f = (orderRaw.fulfillments || []).find(fl => fl.status === 'success' && fl.created_at);
+              if (!f || isCancelled || process.env.RETURN_WINDOW_FROM === 'delivered_only') return { deliveredAt: null, returnDeadline: null };
+              const deadline = new Date(f.created_at);
+              deadline.setDate(deadline.getDate() + returnsLib.RETURN_WINDOW_DAYS);
+              return { deliveredAt: f.created_at, returnDeadline: deadline.toISOString() };
+            })(),
             totalPrice: { amount: orderRaw.total_price, currencyCode: orderRaw.currency },
             subtotalPrice: { amount: orderRaw.subtotal_price, currencyCode: orderRaw.currency },
             totalTax: { amount: orderRaw.total_tax, currencyCode: orderRaw.currency },
@@ -1042,6 +1135,89 @@ async function routes(fastify, options) {
     }
 
     return reply.code(401).send({ error: "No valid access token provided" });
+  });
+
+  // GET /api/customer/orders/:id/invoice
+  // Streams the OrnaVerse invoice for this order as a PDF, in the
+  // "New Invoice Format" only. Same ownership check as GET /orders/:id.
+  fastify.get('/orders/:id/invoice', async (request, reply) => {
+    const accessToken = getAccessToken(request);
+    const { id } = request.params;
+
+    if (!accessToken || accessToken.startsWith('simulated_')) {
+      return reply.code(401).send({ error: "No valid access token provided" });
+    }
+
+    try {
+      const customerData = await shopifyStorefrontFetch(`
+        query($customerAccessToken: String!) {
+          customer(customerAccessToken: $customerAccessToken) { id }
+        }
+      `, { customerAccessToken: accessToken });
+
+      const customerId = customerData?.customer?.id;
+      if (!customerId) {
+        return reply.code(401).send({ error: "Invalid access token or customer not found" });
+      }
+      const numericCustomerId = customerId.split('/').pop();
+
+      let customerEmail = null;
+      let customerPhone = null;
+      try {
+        const { data: adminCustomer } = await shopifyAdminRestFetch(`customers/${numericCustomerId}.json`, {});
+        customerEmail = adminCustomer?.customer?.email;
+        customerPhone = adminCustomer?.customer?.phone;
+      } catch (e) {
+        console.warn("[Backend /customer/orders/:id/invoice] Failed to fetch customer details", e.message);
+      }
+
+      let orderRaw = null;
+      try {
+        const { data } = await shopifyAdminRestFetch(`orders/${id}.json`, {});
+        orderRaw = data?.order;
+      } catch (fetchErr) {
+        try {
+          const { data } = await shopifyAdminRestFetch(`orders.json?name=${encodeURIComponent('#' + id)}&status=any`, {});
+          orderRaw = data?.orders?.[0];
+        } catch (fallbackErr) {
+          console.warn("[Backend /customer/orders/:id/invoice] Order fallback search failed:", fallbackErr.message);
+        }
+      }
+      if (!orderRaw) {
+        return reply.code(404).send({ error: "Order not found" });
+      }
+
+      const orderEmail = orderRaw.email || orderRaw.contact_email;
+      const orderPhone = orderRaw.phone;
+      const isOwner =
+        (orderRaw.customer?.id?.toString() === numericCustomerId) ||
+        (orderEmail && customerEmail && orderEmail.toLowerCase() === customerEmail.toLowerCase()) ||
+        (orderPhone && customerPhone && orderPhone.replace(/\D/g, '') === customerPhone.replace(/\D/g, ''));
+      if (!isOwner) {
+        return reply.code(404).send({ error: "Order not found" });
+      }
+      if (orderRaw.cancelled_at) {
+        return reply.code(404).send({ error: "Invoice is not available for a cancelled order" });
+      }
+
+      const invoice = await findInvoiceForOrder(orderRaw.id, orderRaw.order_number);
+      if (!invoice) {
+        return reply.code(404).send({ error: "Invoice is not available for this order yet" });
+      }
+
+      const pdf = await renderInvoicePdf(invoice.transactionId, invoice.source);
+      const safeName = String(invoice.documentNo || `order-${orderRaw.order_number}`).replace(/[^A-Za-z0-9._-]/g, '_');
+
+      return reply
+        .header('Content-Type', 'application/pdf')
+        .header('Content-Disposition', `attachment; filename="Lucira-Invoice-${safeName}.pdf"`)
+        .header('Access-Control-Expose-Headers', 'Content-Disposition')
+        .header('Cache-Control', 'private, no-store')
+        .send(pdf);
+    } catch (err) {
+      console.error("[Backend /customer/orders/:id/invoice] Failed:", err);
+      return reply.code(502).send({ error: "Could not generate the invoice right now. Please try again shortly." });
+    }
   });
 
   // PATCH /api/customer/profile
