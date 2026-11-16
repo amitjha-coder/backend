@@ -299,7 +299,20 @@ async function routes(fastify, options) {
       if (db && (waybill || trackingResult)) {
         try {
           const latestStatusObj = trackingResult?.latest_status || null;
-          const statusText = latestStatusObj?.clickpost_status_description || (isReverse ? 'In Transit' : 'Processing');
+          const liveBucket = latestStatusObj?.clickpost_status_bucket;
+          const liveDesc = String(latestStatusObj?.clickpost_status_description || latestStatusObj?.status || '');
+          const isLiveDelivered = liveBucket === 6 || (liveDesc.toLowerCase().includes('deliver') && !liveDesc.toLowerCase().includes('outfordelivery'));
+          const liveStatusVal = isLiveDelivered
+            ? 'Delivered'
+            : (liveBucket === 4 || liveDesc.toLowerCase().includes('outfordelivery')
+                ? 'OutForDelivery'
+                : (liveBucket === 3 || liveDesc.toLowerCase().includes('transit')
+                    ? 'InTransit'
+                    : (isReverse ? 'In Transit' : (latestStatusObj?.status || 'Dispatched'))));
+          const liveDescVal = isLiveDelivered
+            ? (latestStatusObj?.remark || 'Shipment successfully delivered')
+            : (latestStatusObj?.remark || liveDesc || (isReverse ? 'In Transit' : 'Processing'));
+
           await db.collection('order_statuses').updateOne(
             {
               $or: [
@@ -336,10 +349,10 @@ async function routes(fastify, options) {
                 }),
                 ...(latestStatusObj ? {
                   clickpost_latest_status: latestStatusObj,
-                  clickpost_status_bucket: latestStatusObj.clickpost_status_bucket,
-                  clickpost_status_description: latestStatusObj.clickpost_status_description,
-                  status: statusText,
-                  reason_status_description: latestStatusObj.status || statusText
+                  clickpost_status_bucket: liveBucket,
+                  clickpost_status_description: liveDesc,
+                  status: liveStatusVal,
+                  reason_status_description: liveDescVal
                 } : {}),
                 clickpost_tracking_url: finalClickpostUrl,
                 updatedAt: new Date()
@@ -407,6 +420,10 @@ async function routes(fastify, options) {
           updatedAt: new Date()
         };
 
+        const isDelivered = bucket === 6 || (String(desc).toLowerCase().includes('deliver') && !String(desc).toLowerCase().includes('outfordelivery'));
+        const statusVal = isDelivered ? 'Delivered' : (bucket === 4 ? 'OutForDelivery' : (bucket === 3 ? 'InTransit' : 'Dispatched'));
+        const descVal = isDelivered ? (latestStatus?.remark || 'Shipment successfully delivered') : (desc || latestStatus?.remark || 'In Transit');
+
         if (isRvp) {
           updateFields.is_rvp = true;
           updateFields.reverse_waybill = String(waybill);
@@ -414,6 +431,9 @@ async function routes(fastify, options) {
           updateFields.reverse_courier_partner_id = payload.courier_partner_id || payload.cp_id || 165;
           updateFields.reference_number = cleanOrderId;
           updateFields.status = desc || 'In Transit';
+        } else {
+          updateFields.status = statusVal;
+          updateFields.reason_status_description = descVal;
         }
 
         await db.collection('order_statuses').updateOne(

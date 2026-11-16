@@ -708,14 +708,24 @@ async function routes(fastify, options) {
             let finalStatus = 'Processing';
             if (isCancelled) {
               finalStatus = 'Cancelled';
+            } else if (
+              customStatus?.clickpost_status_bucket === 6 ||
+              customStatus?.status === 'Delivered' ||
+              (normCustom.includes('deliver') && !normCustom.includes('outfordelivery')) ||
+              order.fulfillment_status === 'fulfilled' ||
+              (order.fulfillments && order.fulfillments.some((f) => (f.shipment_status || '').toLowerCase() === 'delivered'))
+            ) {
+              finalStatus = 'Delivered';
+            } else if (customStatus?.clickpost_status_bucket === 4 || normCustom.includes('outfordelivery') || normCustom.includes('outfordeliver')) {
+              finalStatus = 'Out For Delivery';
+            } else if (customStatus?.clickpost_status_bucket === 3 || normCustom.includes('intransit') || normCustom === 'transit') {
+              finalStatus = 'In Transit';
             } else if (normCustom === 'pogenerated' || normCustom === 'inprogress') {
               finalStatus = 'Processing';
             } else if (invoiceDispatchStage) {
               finalStatus = invoiceDispatchStage;
             } else if (customStatusText) {
               finalStatus = customStatusText;
-            } else if (order.fulfillment_status === 'fulfilled') {
-              finalStatus = 'Delivered';
             }
 
             return {
@@ -894,18 +904,24 @@ async function routes(fastify, options) {
             finalStatus = 'Cancelled';
           } else if (isReverse) {
             finalStatus = customStatusText || 'Return In Transit';
+          } else if (
+            customStatus?.clickpost_status_bucket === 6 ||
+            customStatus?.status === 'Delivered' ||
+            (normCustom.includes('deliver') && !normCustom.includes('outfordelivery')) ||
+            orderRaw.fulfillment_status === 'fulfilled' ||
+            (orderRaw.fulfillments && orderRaw.fulfillments.some((f) => (f.shipment_status || '').toLowerCase() === 'delivered'))
+          ) {
+            finalStatus = 'Delivered';
+          } else if (customStatus?.clickpost_status_bucket === 4 || normCustom.includes('outfordelivery') || normCustom.includes('outfordeliver')) {
+            finalStatus = 'Out For Delivery';
+          } else if (customStatus?.clickpost_status_bucket === 3 || normCustom.includes('intransit') || normCustom === 'transit') {
+            finalStatus = 'In Transit';
           } else if (normCustom === 'pogenerated' || normCustom === 'inprogress') {
             finalStatus = 'Processing';
           } else if (invoiceDispatchStage) {
             finalStatus = invoiceDispatchStage;
-          } else if (normCustom.includes('outfordelivery') || normCustom.includes('outfordeliver')) {
-            finalStatus = 'Out For Delivery';
-          } else if (normCustom.includes('intransit') || normCustom === 'transit') {
-            finalStatus = 'In Transit';
           } else if (customStatusText) {
             finalStatus = customStatusText;
-          } else if (orderRaw.fulfillment_status === 'fulfilled') {
-            finalStatus = 'Delivered';
           }
 
           let trackingInfo = null;
