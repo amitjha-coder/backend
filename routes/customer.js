@@ -6,7 +6,7 @@
 const { shopifyAdminFetch, shopifyStorefrontFetch, shopifyAdminRestFetch } = require('../lib/shopify');
 const returnsLib = require('../lib/returns');
 const { normalizeConvExpLog, saveOptiPhoenix } = require('../lib/optiphoenix');
-const { findInvoiceForOrder, findInvoicesForOrders, renderInvoicePdf } = require('../lib/ornaverseInvoice');
+const { findInvoiceForOrder, findInvoicesForOrders, renderInvoicePdf, getOrderSpecs } = require('../lib/ornaverseInvoice');
 
 // ERP milestone → "Invoice" (just before Dispatch) or "Dispatch".
 // Checks the ERP's ORIGINAL text (reason_status_description) first, because
@@ -973,6 +973,9 @@ async function routes(fastify, options) {
               product_id: item.product_id,
               properties: props,
               shippingDate: itemShippingDate,
+              // Discount applied to this line (order-level discounts are allocated per line by Shopify).
+              discount: Math.round(((item.discount_allocations || []).reduce((s, d) => s + parseFloat(d.amount || 0), 0)
+                || parseFloat(item.total_discount || 0)) * 100) / 100,
               isInsurance
             };
           });
@@ -982,14 +985,21 @@ async function routes(fastify, options) {
           // OrnaVerse invoice (linked by external_order_id = Shopify order id).
           // Non-fatal: the order page must still load if OrnaVerse is slow/down.
           let invoice = { available: false };
+          let specs = null; // ordered vs delivered weights / diamonds per item
           if (!isCancelled && orderRaw.id) {
+            let found = null;
             try {
-              const found = await findInvoiceForOrder(orderRaw.id, orderRaw.order_number);
+              found = await findInvoiceForOrder(orderRaw.id, orderRaw.order_number);
               if (found) {
                 invoice = { available: true, documentNo: found.documentNo, documentDate: found.documentDate };
               }
             } catch (invErr) {
               console.warn("[Backend /customer/orders/:id] Invoice lookup failed (non-fatal):", invErr.message);
+            }
+            try {
+              specs = await getOrderSpecs(orderRaw.id, orderRaw.order_number, found);
+            } catch (specErr) {
+              console.warn("[Backend /customer/orders/:id] Specs lookup failed (non-fatal):", specErr.message);
             }
           }
 
@@ -1005,6 +1015,7 @@ async function routes(fastify, options) {
             reason_status_description: customStatusText || null,
             erpStatus: customStatus?.reason_status_description || null,
             invoice,
+            specs,
             documentDate: customStatus?.documentDate || null,
             statusHistory: customStatus?.history || [],
             fulfillmentStatus: orderRaw.fulfillment_status || (isCancelled ? 'CANCELLED' : 'UNFULFILLED'),
