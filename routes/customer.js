@@ -62,6 +62,30 @@ const ADDRESS_FIELDS = `
   formatted(withName: true, withCompany: true)
 `;
 
+/**
+ * 10-digit Indian mobile from any stored/typed form: "9967337489", "+91 99673 37489",
+ * "09967337489", or "+19967337489". Shopify parses a bare 10-digit number as North
+ * American (+1), which is how "+1 99673 37489" got saved; returns null otherwise.
+ */
+function indianMobileDigits(phone) {
+  const digits = String(phone || "").replace(/\D/g, "");
+  let local = null;
+  if (digits.length === 10) local = digits;
+  else if (digits.length === 12 && digits.startsWith("91")) local = digits.slice(2);
+  else if (digits.length === 11 && (digits.startsWith("0") || digits.startsWith("1"))) local = digits.slice(1);
+  return local && /^[6-9]/.test(local) ? local : null;
+}
+
+/** Display/read fix: India addresses saved as "+1<Indian mobile>" come back as +91. */
+function normalizeIndianPhone(phone, country) {
+  const raw = String(phone || "").trim();
+  if (!raw) return "";
+  const isIndia = !country || /^(india|in|ind)$/i.test(String(country).trim());
+  if (!isIndia) return raw;
+  const local = indianMobileDigits(raw);
+  return local ? `+91${local}` : raw;
+}
+
 function normalizeAddress(address) {
   if (!address) return null;
   return {
@@ -75,7 +99,7 @@ function normalizeAddress(address) {
     province: address.province || "",
     zip: address.zip || "",
     country: address.country || "",
-    phone: address.phone || "",
+    phone: normalizeIndianPhone(address.phone, address.country),
     formatted: Array.isArray(address.formatted) ? address.formatted.filter(Boolean) : [],
   };
 }
@@ -1795,12 +1819,13 @@ function resolveAddressId(id) {
       return reply.code(400).send({ error: "Address data is required" });
     }
 
-    const cleanPhone = String(address.phone || "").replace(/\D/g, "");
-    if (!cleanPhone) {
+    const rawPhoneDigits = String(address.phone || "").replace(/\D/g, "");
+    const mobile = indianMobileDigits(address.phone);
+    if (!rawPhoneDigits) {
       return reply.code(400).send({ error: "Phone number is required" });
     }
-    if (cleanPhone.length !== 10) {
-      return reply.code(400).send({ error: "Phone number must be exactly 10 digits" });
+    if (!mobile) {
+      return reply.code(400).send({ error: "Enter a valid 10-digit mobile number" });
     }
 
     try {
@@ -1828,7 +1853,7 @@ function resolveAddressId(id) {
           province: address.province,
           zip: address.zip,
           country: address.country,
-          phone: cleanPhone,
+          phone: `+91${mobile}`,
         }
       });
 
@@ -1913,12 +1938,13 @@ function resolveAddressId(id) {
         return reply.code(400).send({ error: "Address data is required" });
       }
 
-      const cleanPhone = String(address.phone || "").replace(/\D/g, "");
-      if (!cleanPhone) {
+      const rawPhoneDigits = String(address.phone || "").replace(/\D/g, "");
+      const mobile = indianMobileDigits(address.phone);
+      if (!rawPhoneDigits) {
         return reply.code(400).send({ error: "Phone number is required" });
       }
-      if (cleanPhone.length !== 10) {
-        return reply.code(400).send({ error: "Phone number must be exactly 10 digits" });
+      if (!mobile) {
+        return reply.code(400).send({ error: "Enter a valid 10-digit mobile number" });
       }
 
       const data = await shopifyStorefrontFetch(`
@@ -1946,7 +1972,7 @@ function resolveAddressId(id) {
           province: address.province,
           zip: address.zip,
           country: address.country,
-          phone: cleanPhone,
+          phone: `+91${mobile}`,
         }
       });
 
