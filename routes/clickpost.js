@@ -5,6 +5,7 @@
  */
 
 const { shopifyAdminRestFetch } = require('../lib/shopify');
+const { resolveClickpostEventName, forwardOrderStatusEventToGcp } = require('../lib/clickpostEvents');
 
 const CLICKPOST_USERNAME = process.env.CLICKPOST_USERNAME || '';
 const CLICKPOST_KEY = process.env.CLICKPOST_API_KEY || process.env.CLICKPOST_KEY || '';
@@ -413,6 +414,8 @@ async function routes(fastify, options) {
           { reverse_waybill: String(waybill) }
         ];
 
+        const existingRecord = await db.collection('order_statuses').findOne({ $or: query });
+
         const updateFields = {
           clickpost_latest_status: latestStatus,
           clickpost_status_bucket: bucket,
@@ -450,30 +453,45 @@ async function routes(fastify, options) {
         console.log(`[Clickpost Webhook] Updated tracking for waybill ${waybill}`);
 
         // Forward to GCP WebEngage Order Status Webhook Cloud Function
-        const gcpWebhookUrl = process.env.GCP_ORDER_STATUS_WEBHOOK_URL || 'https://clickpost-order-status-webhook-385594025448.asia-south1.run.app';
-        if (gcpWebhookUrl) {
-          const gcpPayload = {
-            ...payload,
-            order_id: orderId || existingRecord?.orderNumber || existingRecord?.documentNo,
-            order_number: orderId || existingRecord?.orderNumber || existingRecord?.documentNo,
-            mobile: existingRecord?.mobile || payload.mobile || payload.phone || payload.drop_phone_number,
-            customer_name: existingRecord?.partyName || payload.customer_name,
-            waybill: waybill,
-            status_bucket: bucket,
-            status_description: desc,
-            latest_status: latestStatus,
-            tracking_url: existingRecord?.tracking_url || payload.tracking_url,
-            source: 'lucira-backend-clickpost'
-          };
+        const expectedDateRaw =
+          payload.edd ||
+          payload.expected_delivery_date ||
+          existingRecord?.expected_delivery_date ||
+          existingRecord?.targetDispatchDate;
+        const isEarlyDelivery = Boolean(
+          isDelivered &&
+          !isRvp &&
+          expectedDateRaw &&
+          !Number.isNaN(new Date(expectedDateRaw).getTime()) &&
+          Date.now() < new Date(expectedDateRaw).getTime()
+        );
+        const eventName = resolveClickpostEventName({
+          bucket,
+          desc,
+          remark: latestStatus?.remark || latestStatus?.status,
+          isRvp,
+          isEarlyDelivery,
+          explicitEventName: payload.event_name || payload.eventName || "",
+        });
 
-          fetch(gcpWebhookUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(gcpPayload),
-          }).catch((gcpErr) => {
-            console.warn('[Clickpost Webhook] Forward to GCP failed (non-fatal):', gcpErr.message);
-          });
-        }
+        const gcpPayload = {
+          ...payload,
+          event_name: eventName,
+          eventName: eventName,
+          order_id: orderId || existingRecord?.orderNumber || existingRecord?.documentNo,
+          order_number: orderId || existingRecord?.orderNumber || existingRecord?.documentNo,
+          mobile: existingRecord?.mobile || payload.mobile || payload.phone || payload.drop_phone_number,
+          customer_name: existingRecord?.partyName || payload.customer_name,
+          waybill: waybill,
+          status_bucket: bucket,
+          status_description: desc,
+          latest_status: latestStatus,
+          is_rvp: isRvp,
+          tracking_url: existingRecord?.tracking_url || payload.tracking_url,
+          source: 'lucira-backend-clickpost'
+        };
+
+        forwardOrderStatusEventToGcp(gcpPayload);
       }
     } catch (err) {
       console.error('[Clickpost Webhook] Error processing webhook:', err);
