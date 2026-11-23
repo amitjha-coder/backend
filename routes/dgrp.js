@@ -12,6 +12,8 @@
 
 const crypto = require('crypto');
 const { shopifyAdminFetch, shopifyAdminRestFetch } = require('../lib/shopify');
+const { sendDgrpEvent } = require('../lib/dgrpEvents');
+const { runDgrpReminders } = require('../lib/dgrpReminders');
 
 function toSubunits(amount) {
   const numericAmount = Number(amount || 0);
@@ -117,11 +119,16 @@ module.exports = async function (fastify) {
         plain_gold_tenure_months: 3,
         free_gift_title: "Free Diamond Pendant",
         free_gift_value: 15000,
+        // Customer-facing terms, per the Lock & Own PRD v2.0 business rules (BR-1 to BR-13).
         terms: [
-          "Lock 24KT/18KT/14KT gold rate for the selected jewelry with just 10% down payment.",
-          "If gold rate increases, you pay only the locked rate.",
-          "If gold rate decreases, you can pre-close at the lower gold rate with savings applied directly to pending balance.",
-          "No penalty on early pre-closure."
+          "Pay 10% of the order value today to book the selected piece and lock today's gold rate.",
+          "Pay the balance within 3 months for gold jewelry or 6 months for diamond jewelry. At least one payment must be made within 31 days of your previous payment.",
+          "If the gold rate increases, you pay only the locked rate on the gold weight.",
+          "If the gold rate falls below your locked rate, you can pre-close (pay the full balance) and get the lower rate. There is no penalty for early pre-closure.",
+          "Missed payment (default): if no payment is made within 31 days of your previous payment, you lose the lower-rate benefit and the gold rate moves up with the market until the end of your plan.",
+          "Cancellation: 10% of the order value is kept as a cancellation fee and the rest is refunded within 10 working days.",
+          "No interest and no processing fee.",
+          "Your jewelry is dispatched or handed over only after the full amount is paid."
         ]
       };
 
@@ -649,6 +656,12 @@ module.exports = async function (fastify) {
 
       const result = await db.collection('dgrp_plans').insertOne(dgrpDoc);
 
+      // WebEngage: booking confirmation (rate locked, advance received, schedule)
+      sendDgrpEvent('booking_confirmed', { ...dgrpDoc, _id: result.insertedId }, {
+        payment_amount: advanceAmount,
+        paid_at: now,
+      });
+
       return {
         success: true,
         plan_id: result.insertedId,
@@ -736,6 +749,12 @@ module.exports = async function (fastify) {
               }
             }
           ).catch(err => fastify.log.warn(`[DGRP Cancellation Sync Error] Plan ${p._id}: ${err.message}`));
+
+          // WebEngage: cancellation detected from Shopify (plans already cancelled are filtered out above)
+          sendDgrpEvent('plan_cancelled', p, {
+            cancel_reason: p.cancellation.cancel_reason,
+            cancelled_at: p.cancellation.cancelled_at,
+          });
         }
       }
     } catch (err) {
@@ -966,6 +985,21 @@ module.exports = async function (fastify) {
         }
       );
 
+      // WebEngage: payment received (+ plan completed when this was the last installment)
+      const paidIns = updatedInstallments.find(ins => Number(ins.installment_number) === Number(installment_number));
+      const updatedPlan = {
+        ...plan,
+        installments: updatedInstallments,
+        financials: { ...plan.financials, total_paid: totalPaid, amount_pending: pending, status: newStatus }
+      };
+      sendDgrpEvent('payment_success', updatedPlan, {
+        installment_number: Number(installment_number),
+        installment_label: paidIns?.label || '',
+        payment_amount: paidIns?.amount,
+        paid_at: paidIns?.paid_at,
+      });
+      if (allPaid) sendDgrpEvent('plan_completed', updatedPlan);
+
       return {
         success: true,
         message: 'Installment payment recorded successfully',
@@ -1172,6 +1206,18 @@ module.exports = async function (fastify) {
         }
       );
 
+      // WebEngage: pre-closed (fully paid), with the gold-rate savings
+      sendDgrpEvent('preclose_success', {
+        ...plan,
+        installments: updatedInstallments,
+        financials: { ...plan.financials, total_paid: totalPaidFinal, amount_pending: 0, status: 'pre_closed' }
+      }, {
+        payment_amount: Number(amount_paid || 0),
+        gold_savings: Number(gold_savings || 0),
+        closing_gold_rate: currentGoldRate,
+        paid_at: new Date(),
+      });
+
       return {
         success: true,
         message: 'Plan successfully pre-closed at lowest gold rate!',
@@ -1186,6 +1232,24 @@ module.exports = async function (fastify) {
   // ──────────────────────────────────────────────────────────────────────────
   // 10. ADMIN ENDPOINTS
   // ──────────────────────────────────────────────────────────────────────────
+
+  // GET /api/dgrp/admin/reminders/preview — what today's reminder run would send.
+  // Read-only dry run: claims and sends nothing, and returns no customer contact details.
+  fastify.get('/admin/reminders/preview', async (request, reply) => {
+    try {
+      const db = fastify.mongo?.db;
+      if (!db) return reply.code(500).send({ error: 'Database unavailable' });
+      const result = await runDgrpReminders(db, { dryRun: true });
+      return {
+        enabled: process.env.DGRP_REMINDERS_ENABLED === 'true',
+        scanned: result.scanned,
+        due: result.due,
+      };
+    } catch (error) {
+      request.log.error(error);
+      return reply.code(500).send({ error: error.message });
+    }
+  });
 
   // GET /api/dgrp/admin/stats — Analytics & KPIs for dashboard
   fastify.get('/admin/stats', async (request, reply) => {
@@ -1325,12 +1389,27 @@ module.exports = async function (fastify) {
         };
       }
 
+      const before = status === 'cancelled'
+        ? await db.collection('dgrp_plans').findOne({ _id: new ObjectId(String(id)) })
+        : null;
+
       await db.collection('dgrp_plans').updateOne(
         { _id: new ObjectId(String(id)) },
         {
           $set: updateFields
         }
       );
+
+      // WebEngage: cancellation (only when the plan was not already cancelled)
+      if (before && before.financials?.status !== 'cancelled') {
+        sendDgrpEvent('plan_cancelled', {
+          ...before,
+          financials: { ...before.financials, status: 'cancelled' }
+        }, {
+          cancel_reason: updateFields.cancellation.cancel_reason,
+          cancelled_at: updateFields.cancellation.cancelled_at,
+        });
+      }
 
       return { success: true, message: 'Status updated' };
     } catch (error) {

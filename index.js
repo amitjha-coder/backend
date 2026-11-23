@@ -9,6 +9,7 @@ const { startSmartSortScheduler } = require('./lib/smartSortScheduler');
 const { startDiamondShapeScheduler } = require('./lib/diamondShapeScheduler');
 const { startGemstoneScheduler } = require('./lib/gemstoneScheduler');
 const { startOccasionCouponScheduler } = require('./lib/occasionCouponScheduler');
+const { startDgrpReminderScheduler } = require('./lib/dgrpReminderScheduler');
 const { getSkuIndex, attachSkuIndexStore, ensureSkuIndexIndexes, skuIndexStatus } = require('./lib/skuIndex');
 const { governorStats } = require('./lib/shopify');
 
@@ -236,6 +237,8 @@ const start = async () => {
     await startDiamondShapeScheduler(fastify);
     await startGemstoneScheduler(fastify);
     await startOccasionCouponScheduler(fastify);
+    // Lock & Key reminders to WebEngage, daily 10:00 IST (off unless DGRP_REMINDERS_ENABLED=true)
+    await startDgrpReminderScheduler(fastify);
 
   } catch (err) {
     console.error('❌ STARTUP ERROR');
