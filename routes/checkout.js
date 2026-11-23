@@ -1096,7 +1096,20 @@ async function prepareCheckoutDraftOrder({ db, body, gatewayTag = "PhonePe" }) {
     const dynamicAttributes = [];
     if (item.properties) {
       for (const [key, val] of Object.entries(item.properties)) {
-        if (val && typeof val === 'string' && !key.startsWith('_byj_preview') && !key.startsWith('_byj_charms_json')) {
+        if (
+          key === "is_free_gift" ||
+          key === "_is_free_gift" ||
+          key.startsWith("_byj_preview") ||
+          key.startsWith("_byj_charms_json")
+        ) {
+          continue;
+        }
+        if (
+          val !== undefined &&
+          val !== null &&
+          String(val).trim() !== "" &&
+          !staticAttributes.some((a) => a.key === key)
+        ) {
           dynamicAttributes.push({ key, value: String(val) });
         }
       }
@@ -1108,13 +1121,21 @@ async function prepareCheckoutDraftOrder({ db, body, gatewayTag = "PhonePe" }) {
       valueType: "FIXED_AMOUNT"
     } : undefined;
 
-    return {
-      variantId: item.variantId,
+    const lineItem = {
       quantity: Number(item.quantity || 1),
       originalUnitPrice: unitPrice,
-      customAttributes: [...staticAttributes, ...dynamicAttributes],
+      customAttributes: [...staticAttributes, ...dynamicAttributes]
+        .filter((attr) => attr.value !== "" && attr.value !== "0" && attr.value !== "undefined" && attr.value !== "null"),
       appliedDiscount
     };
+
+    if (isGoldCoin) {
+      lineItem.title = item.title || "Free Gold Coin";
+    } else {
+      lineItem.variantId = vId || item.variantId;
+    }
+
+    return lineItem;
   });
 
   const totalDiscountAmount = couponValue + nectorValue;
