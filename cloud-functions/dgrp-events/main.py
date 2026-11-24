@@ -5,7 +5,7 @@ Cloud Run function (Python, functions-framework). Entry point: dgrp_events
 
 The Lucira backend POSTs flat JSON here (fire-and-forget, same pattern as the
 order-status webhook). This function:
-  1. checks the shared secret (X-Webhook-Secret) when DGRP_EVENTS_SECRET is set,
+  1. checks the shared secret (X-Webhook-Secret) against DGRP_EVENTS_SECRET (required),
   2. creates/updates the WebEngage user (CUID = +91XXXXXXXXXX, same as the website),
   3. sends ONE WebEngage event, "DGRP Customer Status" (like the ClickPost order-status event),
      with the status inside eventData: customer_status (e.g. "payment_reminder") and
