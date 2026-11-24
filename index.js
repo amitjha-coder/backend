@@ -90,6 +90,7 @@ fastify.register(require('./routes/scratchCard'), { prefix: '/api/settings/signu
 fastify.register(require('./routes/stores'), { prefix: '/api/stores' });
 fastify.register(require('./routes/shopify'), { prefix: '/api/shopify' });
 fastify.register(require('./routes/admin'), { prefix: '/api/admin' });
+fastify.register(require('./routes/adminAuth'), { prefix: '/api/admin-auth' });
 fastify.register(require('./routes/collection'), { prefix: '/api/collection' });
 fastify.register(require('./routes/products'), { prefix: '/api/products' });
 fastify.register(require('./routes/auth'), { prefix: '/api/auth' });

@@ -49,3 +49,7 @@ secrets/*
 !secrets/*.example.json
 *.bak-*
 .env.bak*
+
+# Python bytecode (e.g. from testing cloud-functions locally)
+__pycache__/
+*.pyc

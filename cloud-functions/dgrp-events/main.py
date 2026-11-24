@@ -6,9 +6,11 @@ Cloud Run function (Python, functions-framework). Entry point: dgrp_events
 The Lucira backend POSTs flat JSON here (fire-and-forget, same pattern as the
 order-status webhook). This function:
   1. checks the shared secret (X-Webhook-Secret) when DGRP_EVENTS_SECRET is set,
-  2. maps the event key to a WebEngage event name,
-  3. creates/updates the WebEngage user (CUID = +91XXXXXXXXXX, same as the website),
-  4. sends the event with an IST eventTime and a de-duplication x-request-id.
+  2. creates/updates the WebEngage user (CUID = +91XXXXXXXXXX, same as the website),
+  3. sends ONE WebEngage event, "DGRP Customer Status" (like the ClickPost order-status event),
+     with the status inside eventData: customer_status (e.g. "payment_reminder") and
+     customer_status_description (e.g. "Payment Reminder"). Journeys filter on customer_status.
+  4. uses an IST eventTime and a de-duplication x-request-id.
 
 Request body (POST, JSON):
   {
@@ -27,6 +29,7 @@ Environment variables:
   WEBENGAGE_API_HOST      optional, default https://api.in.webengage.com (India data center)
   DGRP_EVENTS_SECRET      optional but recommended; callers must send it as X-Webhook-Secret
   UPSERT_USER             optional, "false" to skip the users API call (default true)
+  WEBENGAGE_EVENT_NAME    optional, default "DGRP Customer Status"
 """
 
 import hashlib
@@ -47,19 +50,23 @@ IST = timezone(timedelta(hours=5, minutes=30))
 TIMEOUT_SECONDS = 10
 MAX_ATTEMPTS = 3
 
-# Event keys accepted from the backend -> WebEngage event names (PRD v2.0 notification matrix).
+# Every DGRP update goes to WebEngage as this one event; the status travels in eventData.
+EVENT_NAME = os.environ.get("WEBENGAGE_EVENT_NAME", "DGRP Customer Status")
+
+# customer_status values accepted from the backend -> customer_status_description
+# (PRD v2.0 notification matrix row numbers in the comments).
 EVENTS = {
-    "booking_confirmed": "DGRP Booking Confirmed",   # 1  on enrollment
-    "payment_reminder": "DGRP Payment Reminder",     # 2-4 T-7 / T-3 / T-1 (send days_to_due)
-    "payment_success": "DGRP Payment Success",       # 5  on each payment
-    "payment_missed": "DGRP Payment Missed",         # 6-7 T+1 / T+3 (send days_overdue)
-    "default_warning": "DGRP Default Warning",       # 8  1 day before 31-day breach
-    "default_applied": "DGRP Default Applied",       # 9  on 31-day breach
-    "dip_alert": "DGRP Dip Alert",                   # 10 gold below locked rate
-    "preclose_success": "DGRP Preclose Success",     # 11 full payment by pre-close
-    "plan_completed": "DGRP Plan Completed",         # 11 all installments paid
-    "collection_ready": "DGRP Collection Ready",     # 12 piece ready
-    "plan_cancelled": "DGRP Plan Cancelled",         # 14 on cancellation
+    "booking_confirmed": "Booking Confirmed",   # 1  on enrollment
+    "payment_reminder": "Payment Reminder",     # 2-4 T-7 / T-3 / T-1 (send days_to_due)
+    "payment_success": "Payment Success",       # 5  on each payment
+    "payment_missed": "Payment Missed",         # 6-7 T+1 / T+3 (send days_overdue)
+    "default_warning": "Default Warning",       # 8  last day to keep the locked rate
+    "default_applied": "Default Applied",       # 9  day after that deadline
+    "dip_alert": "Dip Alert",                   # 10 gold below locked rate
+    "preclose_success": "Preclose Success",     # 11 full payment by pre-close
+    "plan_completed": "Plan Completed",         # 11 all installments paid
+    "collection_ready": "Collection Ready",     # 12 piece ready
+    "plan_cancelled": "Plan Cancelled",         # 14 on cancellation
 }
 
 NUMBER_FIELDS = {
@@ -76,7 +83,7 @@ STRING_FIELDS = {
     "installment_label", "cancel_reason", "free_gift_title", "plan_url", "pay_url", "source",
 }
 # Never forwarded as event attributes (identity fields go to the user profile instead).
-IDENTITY_FIELDS = {"event", "mobile", "phone", "email", "customer_name", "first_name", "last_name", "dedupe_key"}
+IDENTITY_FIELDS = {"event", "customer_status", "mobile", "phone", "email", "customer_name", "first_name", "last_name", "dedupe_key"}
 
 
 def to_e164(phone):
@@ -202,10 +209,11 @@ def dgrp_events(request):
     if not isinstance(body, dict):
         return json_response({"ok": False, "error": "Body must be a JSON object"}, 400)
 
-    event_key = str(body.get("event") or "").strip()
-    event_name = EVENTS.get(event_key)
-    if not event_name:
-        return json_response({"ok": False, "error": f"Unknown event '{event_key}'", "events": sorted(EVENTS)}, 400)
+    # The backend sends the status as "event" (customer_status is also accepted).
+    event_key = str(body.get("event") or body.get("customer_status") or "").strip()
+    status_description = EVENTS.get(event_key)
+    if not status_description:
+        return json_response({"ok": False, "error": f"Unknown customer_status '{event_key}'", "events": sorted(EVENTS)}, 400)
 
     user_id = to_e164(body.get("mobile") or body.get("phone"))
     if not user_id:
@@ -234,16 +242,23 @@ def dgrp_events(request):
     ))
     request_id = hashlib.sha1(dedupe.encode("utf-8")).hexdigest()
 
+    event_data = {
+        "customer_status": event_key,
+        "customer_status_description": status_description,
+        **build_event_data(body),
+    }
     event = {
         "userId": user_id,
-        "eventName": event_name,
+        "eventName": EVENT_NAME,
         "eventTime": now.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "eventData": build_event_data(body),
+        "eventData": event_data,
     }
     ok, status, text = we_post("events", event, request_id=request_id)
     if not ok:
-        log.error("Event %s failed for plan %s: %s %s", event_name, body.get("plan_code"), status, text)
-        return json_response({"ok": False, "event": event_name, "webengage_status": status, "error": text}, 502)
+        log.error("%s (%s) failed for plan %s: %s %s", EVENT_NAME, event_key, body.get("plan_code"), status, text)
+        return json_response({"ok": False, "event": EVENT_NAME, "customer_status": event_key,
+                              "webengage_status": status, "error": text}, 502)
 
-    log.info("Sent %s for plan %s", event_name, body.get("plan_code"))
-    return json_response({"ok": True, "event": event_name, "user_id": user_id, "webengage_status": status})
+    log.info("Sent %s (%s) for plan %s", EVENT_NAME, event_key, body.get("plan_code"))
+    return json_response({"ok": True, "event": EVENT_NAME, "customer_status": event_key,
+                          "user_id": user_id, "webengage_status": status})
