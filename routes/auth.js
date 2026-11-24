@@ -5,7 +5,7 @@
 
 const crypto = require('crypto');
 const { shopifyAdminFetch, shopifyStorefrontFetch, shopifyAdminRestFetch } = require('../lib/shopify');
-const { drawPrize, findPrize, findCustomerReward, saveCustomerPrize, toRewardPayload } = require('../lib/signupRewards');
+const { getRewardConfig, drawPrize, findPrize, findCustomerReward, saveCustomerPrize, toRewardPayload } = require('../lib/signupRewards');
 const { saveOptiPhoenix } = require('../lib/optiphoenix');
 
 function formatMobile(raw) {
@@ -148,12 +148,13 @@ async function routes(fastify, options) {
     const { mobile } = request.body || {};
     if (!mobile) return reply.code(400).send({ error: 'Mobile required' });
 
-    const found = await findCustomerReward(formatMobile(mobile));
+    const { prizes, windowDays } = await getRewardConfig(fastify.mongo.db);
+    const found = await findCustomerReward(formatMobile(mobile), prizes);
     if (!found) return { exists: false, reward: null };
     return {
       exists: true,
       firstName: found.firstName,
-      reward: toRewardPayload(found.prize, { createdAt: found.createdAt, withCode: false }),
+      reward: toRewardPayload(found.prize, { createdAt: found.createdAt, withCode: false, windowDays }),
     };
   });
 
@@ -229,13 +230,14 @@ async function routes(fastify, options) {
       let reward = null;
       if (rewardSource === 'scratch_card') {
         try {
-          const stored = findPrize(customer.metafield?.value);
+          const { prizes, windowDays } = await getRewardConfig(fastify.mongo.db);
+          const stored = findPrize(customer.metafield?.value, prizes);
           if (stored) {
-            reward = toRewardPayload(stored, { createdAt: customer.createdAt, withCode: true });
+            reward = toRewardPayload(stored, { createdAt: customer.createdAt, withCode: true, windowDays });
           } else {
-            const prize = drawPrize();
+            const prize = drawPrize(prizes);
             await saveCustomerPrize(customer.id, prize);
-            reward = toRewardPayload(prize, { createdAt: null, withCode: true, fresh: true });
+            reward = toRewardPayload(prize, { createdAt: null, withCode: true, fresh: true, windowDays });
           }
         } catch (err) {
           console.error('[verify-otp] Scratch reward failed:', err.message);
@@ -361,7 +363,8 @@ async function routes(fastify, options) {
 
     // Scratch card: the prize is drawn here, never trusted from the browser,
     // and stored as the label format the reward-coupon route reads.
-    const scratchPrize = rewardSource === 'scratch_card' ? drawPrize() : null;
+    const rewardConfig = rewardSource === 'scratch_card' ? await getRewardConfig(fastify.mongo.db) : null;
+    const scratchPrize = rewardConfig ? drawPrize(rewardConfig.prizes) : null;
     if (scratchPrize) {
       wonPrize = scratchPrize.label;
       prizeLabel = scratchPrize.label;
@@ -508,7 +511,7 @@ async function routes(fastify, options) {
         user: userData,
         accessToken: finalToken,
         ...(scratchPrize
-          ? { reward: toRewardPayload(scratchPrize, { createdAt: null, withCode: true, fresh: true }) }
+          ? { reward: toRewardPayload(scratchPrize, { createdAt: null, withCode: true, fresh: true, windowDays: rewardConfig.windowDays }) }
           : {})
       };
     } catch (e) {

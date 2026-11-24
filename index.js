@@ -86,6 +86,7 @@ fastify.register(require('./routes/cart'), { prefix: '/api/cart' });
 fastify.register(require('./routes/wishlist'), { prefix: '/api/wishlist' });
 fastify.register(require('./routes/pincodes'), { prefix: '/api/pincodes' });
 fastify.register(require('./routes/settings'), { prefix: '/api/settings' });
+fastify.register(require('./routes/scratchCard'), { prefix: '/api/settings/signup-scratch-card' });
 fastify.register(require('./routes/stores'), { prefix: '/api/stores' });
 fastify.register(require('./routes/shopify'), { prefix: '/api/shopify' });
 fastify.register(require('./routes/admin'), { prefix: '/api/admin' });

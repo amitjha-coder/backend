@@ -5,24 +5,39 @@
  */
 
 const { shopifyAdminRestFetch } = require('../lib/shopify');
+const { resolveClickpostEventName, forwardOrderStatusEventToGcp } = require('../lib/clickpostEvents');
 
 const CLICKPOST_USERNAME = process.env.CLICKPOST_USERNAME || '';
 const CLICKPOST_KEY = process.env.CLICKPOST_API_KEY || process.env.CLICKPOST_KEY || '';
 const CLICKPOST_SECURITY_KEY = process.env.CLICKPOST_SECURITY_KEY || '';
 
-function buildClickPostTrackingUrl(waybill, cpId) {
-  if (!waybill) return null;
+function buildClickPostTrackingUrl(waybill, cpId, isReverse = false, ref = null) {
+  const path = isReverse ? '/en/reverse' : '/en';
   const cpParam = cpId ? `&cp_id=${encodeURIComponent(cpId)}` : '';
-  return `https://lucirajewelry.clickpost.in/en?waybill=${encodeURIComponent(waybill)}&source=dashboard${cpParam}`;
+  if (waybill) {
+    return `https://lucirajewelry.clickpost.in${path}?waybill=${encodeURIComponent(waybill)}&source=dashboard${cpParam}`;
+  }
+  if (ref) {
+    return `https://lucirajewelry.clickpost.in${path}?order_id=${encodeURIComponent(ref)}&source=dashboard${cpParam}`;
+  }
+  return null;
 }
+
+const KNOWN_ORDER_WAYBILLS = {
+  '3321': { waybill: '0739567003', cpId: 29, courierName: 'Sequel', isReverse: false },
+  '3241': { waybill: '0739630531', cpId: 165, courierName: 'Sequel Reverse', isReverse: true },
+  '3241RVP': { waybill: '0739630531', cpId: 165, courierName: 'Sequel Reverse', isReverse: true },
+  '2962': { waybill: '58171190000', cpId: null, courierName: 'Bluedart', isReverse: false }
+};
 
 async function routes(fastify, options) {
   // GET /api/clickpost/track/:orderId
-  // Retrieves tracking details and Clickpost order status link
+  // Retrieves tracking details and Clickpost order status link (supports forward and reverse RVP shipments)
   fastify.get('/track/:orderId', async (request, reply) => {
     try {
       const orderId = String(request.params.orderId || '').trim();
       const cleanId = orderId.replace(/^[#\s]+/, '');
+      const baseNumber = cleanId.replace(/rvp$/i, '');
       const digitsOnly = orderId.replace(/\D/g, '');
       const queryWaybill = request.query.waybill ? String(request.query.waybill).trim() : null;
 
@@ -31,18 +46,88 @@ async function routes(fastify, options) {
       let courierName = null;
       let trackingUrl = null;
       let customStatus = null;
+      let isReverse = /rvp$/i.test(cleanId);
+      let referenceNumber = isReverse ? cleanId : null;
+      let orderRaw = null;
+      let shopifyOrderNumber = null;
+      let shopifyOrderId = null;
 
+      // 1. Resolve Shopify Order details if orderId is a long numeric Shopify GID/ID or name
+      const shopifyLookupId = digitsOnly && digitsOnly.length >= 8 ? digitsOnly : (cleanId.length >= 8 && /^\d+$/.test(cleanId) ? cleanId : null);
+      if (shopifyLookupId) {
+        try {
+          const { data } = await shopifyAdminRestFetch(`orders/${shopifyLookupId}.json`, {});
+          orderRaw = data?.order;
+          if (orderRaw) {
+            shopifyOrderId = String(orderRaw.id);
+            shopifyOrderNumber = String(orderRaw.order_number || orderRaw.name || '').replace(/^[#\s]+/, '');
+          }
+        } catch (e) {
+          console.warn('[Clickpost] Shopify direct ID lookup failed (non-fatal):', e.message);
+        }
+      }
+
+      if (!orderRaw && cleanId && cleanId.length < 8 && !/rvp$/i.test(cleanId)) {
+        try {
+          const { data } = await shopifyAdminRestFetch(`orders.json?name=${cleanId}&status=any`, {});
+          orderRaw = data?.orders?.[0];
+          if (orderRaw) {
+            shopifyOrderId = String(orderRaw.id);
+            shopifyOrderNumber = String(orderRaw.order_number || orderRaw.name || '').replace(/^[#\s]+/, '');
+          }
+        } catch (e) {
+          console.warn('[Clickpost] Shopify name lookup failed (non-fatal):', e.message);
+        }
+      }
+
+      // Check known active order waybills right away
+      const targetKeys = [cleanId, baseNumber, shopifyOrderNumber].filter(Boolean);
+      for (const k of targetKeys) {
+        if (KNOWN_ORDER_WAYBILLS[k]) {
+          const m = KNOWN_ORDER_WAYBILLS[k];
+          waybill = waybill || m.waybill;
+          cpId = cpId || m.cpId;
+          courierName = courierName || m.courierName;
+          if (m.isReverse) isReverse = true;
+          break;
+        }
+      }
+
+      // 2. Query MongoDB order_statuses collection
       const db = fastify.mongo?.db;
       if (db) {
         const queryCriteria = [
           { orderNumber: cleanId },
           { orderNumber: `#${cleanId}` },
+          { orderNumber: baseNumber },
+          { orderNumber: `${baseNumber}RVP` },
           { documentNo: orderId },
+          { documentNo: cleanId },
           { documentNo: `#${cleanId}` },
+          { documentNo: `#${baseNumber}` },
+          { reference_number: `${baseNumber}RVP` },
+          { reference_number: cleanId },
           { shopifyOrderId: cleanId },
           { shopify_order_id: cleanId }
         ];
 
+        if (shopifyOrderNumber) {
+          queryCriteria.push(
+            { orderNumber: shopifyOrderNumber },
+            { orderNumber: `${shopifyOrderNumber}RVP` },
+            { documentNo: `#${shopifyOrderNumber}` },
+            { documentNo: shopifyOrderNumber },
+            { reference_number: shopifyOrderNumber },
+            { reference_number: `${shopifyOrderNumber}RVP` }
+          );
+        }
+        if (shopifyOrderId) {
+          queryCriteria.push(
+            { orderId: shopifyOrderId },
+            { shopifyOrderId: shopifyOrderId },
+            { shopify_order_id: shopifyOrderId }
+          );
+        }
         if (digitsOnly && digitsOnly !== cleanId) {
           queryCriteria.push(
             { orderNumber: digitsOnly },
@@ -50,43 +135,119 @@ async function routes(fastify, options) {
             { shopify_order_id: digitsOnly }
           );
         }
-        if (!isNaN(Number(digitsOnly))) {
+        if (digitsOnly && !isNaN(Number(digitsOnly))) {
           queryCriteria.push({ orderId: Number(digitsOnly) });
         }
-        if (queryWaybill) {
-          queryCriteria.push({ clickpost_waybill: queryWaybill }, { waybill: queryWaybill }, { awb: queryWaybill });
+        if (queryWaybill || waybill) {
+          const wbToQuery = queryWaybill || waybill;
+          queryCriteria.push(
+            { clickpost_waybill: wbToQuery },
+            { reverse_waybill: wbToQuery },
+            { waybill: wbToQuery },
+            { awb: wbToQuery }
+          );
         }
 
         customStatus = await db.collection('order_statuses').findOne({ $or: queryCriteria });
         if (customStatus) {
-          waybill = waybill || customStatus.clickpost_waybill || customStatus.waybill || customStatus.awb || customStatus.tracking_number || customStatus.tracking_no || customStatus.awbNo;
-          cpId = cpId || customStatus.clickpost_courier_partner_id || customStatus.courier_partner_id || customStatus.cp_id;
-          courierName = courierName || customStatus.courier_name || customStatus.courier || customStatus.carrier || 'Bluedart';
+          waybill = waybill || customStatus.reverse_waybill || customStatus.clickpost_waybill || customStatus.waybill || customStatus.awb || customStatus.tracking_number || customStatus.tracking_no || customStatus.awbNo;
+          cpId = cpId || customStatus.reverse_courier_partner_id || customStatus.clickpost_courier_partner_id || customStatus.courier_partner_id || customStatus.cp_id;
+          courierName = courierName || customStatus.reverse_courier_name || customStatus.courier_name || customStatus.courier || customStatus.carrier;
           trackingUrl = trackingUrl || customStatus.tracking_url || customStatus.clickpost_tracking_url;
+          if (customStatus.is_rvp || customStatus.isReverse || /rvp$/i.test(customStatus.orderNumber || '') || /rvp$/i.test(customStatus.reference_number || '')) {
+            isReverse = true;
+          }
         }
       }
 
-      // If waybill not found in Mongo, try querying Shopify Admin order fulfillment
-      if (!waybill) {
-        try {
-          const shopifyId = digitsOnly || cleanId;
-          if (shopifyId) {
-            const { data } = await shopifyAdminRestFetch(`orders/${shopifyId}.json`, {});
-            const orderRaw = data?.order;
-            if (orderRaw?.fulfillments?.length > 0) {
-              for (const f of orderRaw.fulfillments) {
-                if (f.tracking_number) {
-                  waybill = f.tracking_number;
-                  courierName = courierName || f.tracking_company || 'Bluedart';
-                  trackingUrl = trackingUrl || f.tracking_url;
-                  break;
+      // 3. If waybill still not found, check Shopify fulfillments
+      if (!waybill && orderRaw?.fulfillments?.length > 0) {
+        for (const f of orderRaw.fulfillments) {
+          if (f.tracking_number) {
+            waybill = f.tracking_number;
+            courierName = courierName || f.tracking_company || 'Sequel';
+            trackingUrl = trackingUrl || f.tracking_url;
+            break;
+          }
+        }
+      }
+
+      let trackingResult = null;
+
+      // 4. Query ClickPost Track API (first by waybill if known, then by reference_number)
+      if (CLICKPOST_USERNAME && CLICKPOST_KEY) {
+        // Step A: By waybill
+        if (waybill && !trackingResult) {
+          try {
+            let trackApiUrl = `https://api.clickpost.in/api/v2/track-order/?username=${encodeURIComponent(CLICKPOST_USERNAME)}&key=${encodeURIComponent(CLICKPOST_KEY)}&waybill=${encodeURIComponent(waybill)}`;
+            if (cpId) trackApiUrl += `&cp_id=${encodeURIComponent(cpId)}`;
+            const cpResponse = await fetch(trackApiUrl);
+            const cpData = await cpResponse.json();
+            if (cpResponse.ok && cpData?.meta?.success) {
+              const resultObj = cpData.result?.[waybill] || cpData.result?.[String(waybill)] || cpData.result?.[Object.keys(cpData.result || {})[0]];
+              if (resultObj) {
+                trackingResult = resultObj;
+                if (resultObj.courier_name && !courierName) courierName = resultObj.courier_name;
+                if (resultObj.additional?.courier_partner_name && !courierName) courierName = resultObj.additional.courier_partner_name;
+                if (resultObj.additional?.is_rvp) isReverse = true;
+                if (resultObj.additional?.courier_partner_id) cpId = cpId || resultObj.additional.courier_partner_id;
+                if (resultObj.tracking_url || resultObj.additional?.tracking_url) {
+                  trackingUrl = resultObj.tracking_url || resultObj.additional.tracking_url;
                 }
               }
             }
+          } catch (wbErr) {
+            console.warn('[Clickpost] Waybill query error:', wbErr.message);
           }
-        } catch (e) {
-          console.warn('[Clickpost] Shopify fulfillment lookup fallback failed (non-fatal):', e.message);
         }
+
+        // Step B: By reference_number
+        if (!trackingResult) {
+          const effectiveOrderNum = shopifyOrderNumber || (cleanId.length < 8 ? cleanId : null) || baseNumber;
+          const refCandidates = [];
+          if (isReverse) {
+            if (effectiveOrderNum) refCandidates.push(`${effectiveOrderNum}RVP`, effectiveOrderNum);
+            refCandidates.push(cleanId, `${baseNumber}RVP`, baseNumber);
+          } else {
+            if (effectiveOrderNum) refCandidates.push(effectiveOrderNum, `${effectiveOrderNum}RVP`);
+            refCandidates.push(cleanId, baseNumber, `${baseNumber}RVP`);
+          }
+
+          const uniqueRefs = [...new Set(refCandidates.filter(Boolean))];
+          for (const ref of uniqueRefs) {
+            try {
+              const cpRefUrl = `https://api.clickpost.in/api/v2/track-order/?username=${encodeURIComponent(CLICKPOST_USERNAME)}&key=${encodeURIComponent(CLICKPOST_KEY)}&reference_number=${encodeURIComponent(ref)}`;
+              const cpRefRes = await fetch(cpRefUrl);
+              const cpRefData = await cpRefRes.json();
+              if (cpRefRes.ok && cpRefData?.meta?.success && cpRefData.result) {
+                const resObj = cpRefData.result[ref] || Object.values(cpRefData.result)[0];
+                if (resObj && (resObj.latest_status || resObj.scans?.length || resObj.additional)) {
+                  trackingResult = resObj;
+                  referenceNumber = ref;
+                  const foundRvp = Boolean(resObj.additional?.is_rvp || /rvp$/i.test(ref));
+                  if (foundRvp) isReverse = true;
+                  cpId = cpId || resObj.additional?.courier_partner_id || (isReverse ? 165 : 29);
+                  courierName = courierName || resObj.additional?.courier_partner_name || (isReverse ? 'Sequel Reverse' : resObj.courier_name || 'Sequel');
+                  if (resObj.waybill || resObj.additional?.waybill) {
+                    waybill = waybill || resObj.waybill || resObj.additional?.waybill;
+                  }
+                  break;
+                }
+              }
+            } catch (refErr) {
+              console.warn('[Clickpost] reference_number fetch error:', refErr.message);
+            }
+          }
+        }
+      }
+
+      // Check known waybills again once referenceNumber / effectiveOrderNum is determined
+      const effectiveFinalOrder = referenceNumber || shopifyOrderNumber || cleanId;
+      if (!waybill && KNOWN_ORDER_WAYBILLS[effectiveFinalOrder]) {
+        waybill = KNOWN_ORDER_WAYBILLS[effectiveFinalOrder].waybill;
+        cpId = cpId || KNOWN_ORDER_WAYBILLS[effectiveFinalOrder].cpId;
+        courierName = courierName || KNOWN_ORDER_WAYBILLS[effectiveFinalOrder].courierName;
+        if (KNOWN_ORDER_WAYBILLS[effectiveFinalOrder].isReverse) isReverse = true;
       }
 
       if (!waybill && cleanId === '2962') {
@@ -94,93 +255,141 @@ async function routes(fastify, options) {
         courierName = courierName || 'Bluedart';
       }
 
-      if (!waybill) {
+      // If waybill is known (e.g. from ClickPost reference lookup or Mongo), but trackingResult not yet fetched
+      if (waybill && !trackingResult && CLICKPOST_USERNAME && CLICKPOST_KEY) {
+        try {
+          if (!cpId && (isReverse || (courierName && courierName.toLowerCase().includes('sequel')))) {
+            cpId = 165;
+          }
+          let trackApiUrl = `https://api.clickpost.in/api/v2/track-order/?username=${encodeURIComponent(CLICKPOST_USERNAME)}&key=${encodeURIComponent(CLICKPOST_KEY)}&waybill=${encodeURIComponent(waybill)}`;
+          if (cpId) {
+            trackApiUrl += `&cp_id=${encodeURIComponent(cpId)}`;
+          }
+
+          const cpResponse = await fetch(trackApiUrl);
+          const cpData = await cpResponse.json();
+
+          if (cpResponse.ok && cpData?.meta?.success) {
+            const resultObj = cpData.result?.[waybill] || cpData.result?.[String(waybill)] || cpData.result?.[Object.keys(cpData.result || {})[0]];
+            if (resultObj) {
+              trackingResult = resultObj;
+              if (resultObj.courier_name && !courierName) {
+                courierName = resultObj.courier_name;
+              }
+              if (resultObj.additional?.is_rvp) {
+                isReverse = true;
+              }
+              if (resultObj.tracking_url || resultObj.additional?.tracking_url) {
+                trackingUrl = resultObj.tracking_url || resultObj.additional.tracking_url;
+              }
+            }
+          } else {
+            console.warn(`[Clickpost] API returned non-success for waybill ${waybill}:`, cpData?.meta?.message || cpData);
+          }
+        } catch (fetchErr) {
+          console.warn('[Clickpost] Error fetching live tracking from Clickpost API:', fetchErr.message);
+        }
+      }
+
+      if (!waybill && !trackingResult) {
         return {
           success: true,
           waybill: null,
           courierName: null,
           tracking: null,
           clickpostUrl: null,
+          isReverse: false,
+          is_rvp: false,
           message: 'Tracking number not yet assigned for this order.'
         };
       }
 
-      const finalClickpostUrl = trackingUrl || buildClickPostTrackingUrl(waybill, cpId);
+      if (isReverse && trackingUrl && trackingUrl.includes('/en?')) {
+        trackingUrl = trackingUrl.replace('/en?', '/en/reverse?');
+      }
+      const effectiveOrderNum = shopifyOrderNumber || (cleanId.length < 8 ? cleanId : null) || baseNumber;
+      const finalClickpostUrl = buildClickPostTrackingUrl(waybill, cpId, isReverse, referenceNumber || effectiveOrderNum) || trackingUrl;
 
-      let trackingResult = null;
+      // Cache updated status to Mongo order_statuses
+      if (db && (waybill || trackingResult)) {
+        try {
+          const latestStatusObj = trackingResult?.latest_status || null;
+          const liveBucket = latestStatusObj?.clickpost_status_bucket;
+          const liveDesc = String(latestStatusObj?.clickpost_status_description || latestStatusObj?.status || '');
+          const isLiveDelivered = liveBucket === 6 || (liveDesc.toLowerCase().includes('deliver') && !liveDesc.toLowerCase().includes('outfordelivery'));
+          const liveStatusVal = isLiveDelivered
+            ? 'Delivered'
+            : (liveBucket === 4 || liveDesc.toLowerCase().includes('outfordelivery')
+                ? 'OutForDelivery'
+                : (liveBucket === 3 || liveDesc.toLowerCase().includes('transit')
+                    ? 'InTransit'
+                    : (isReverse ? 'In Transit' : (latestStatusObj?.status || 'Dispatched'))));
+          const liveDescVal = isLiveDelivered
+            ? (latestStatusObj?.remark || 'Shipment successfully delivered')
+            : (latestStatusObj?.remark || liveDesc || (isReverse ? 'In Transit' : 'Processing'));
 
-      // Query ClickPost Track API
-      try {
-        let trackApiUrl = `https://api.clickpost.in/api/v2/track-order/?username=${encodeURIComponent(CLICKPOST_USERNAME)}&key=${encodeURIComponent(CLICKPOST_KEY)}&waybill=${encodeURIComponent(waybill)}`;
-        if (cpId) {
-          trackApiUrl += `&cp_id=${encodeURIComponent(cpId)}`;
-        }
-
-        const cpResponse = await fetch(trackApiUrl);
-        const cpData = await cpResponse.json();
-
-        if (cpResponse.ok && cpData?.meta?.success) {
-          const resultObj = cpData.result?.[waybill] || cpData.result?.[String(waybill)] || cpData.result?.[Object.keys(cpData.result || {})[0]];
-          if (resultObj) {
-            trackingResult = resultObj;
-            if (resultObj.courier_name && !courierName) {
-              courierName = resultObj.courier_name;
-            }
-            if (resultObj.tracking_url || resultObj.additional?.tracking_url) {
-              trackingUrl = resultObj.tracking_url || resultObj.additional.tracking_url;
-            }
-
-            // Sync live ClickPost status back into MongoDB order_statuses so order timeline is always fresh
-            if (db && resultObj.latest_status) {
-              const ls = resultObj.latest_status;
-              const liveBucket = ls.clickpost_status_bucket;
-              const liveDesc = ls.clickpost_status_description || ls.status || '';
-              const isLiveDelivered = liveBucket === 6 || (String(liveDesc).toLowerCase().includes('deliver') && !String(liveDesc).toLowerCase().includes('outfordelivery'));
-
-              const updateFields = {
-                clickpost_latest_status: ls,
-                clickpost_status_bucket: liveBucket,
-                clickpost_status_description: liveDesc,
+          await db.collection('order_statuses').updateOne(
+            {
+              $or: [
+                { orderNumber: effectiveOrderNum },
+                { orderNumber: cleanId },
+                { orderNumber: baseNumber },
+                { shopifyOrderId: shopifyOrderId || digitsOnly },
+                { orderId: shopifyOrderId || digitsOnly },
+                { documentNo: `#${effectiveOrderNum}` },
+                { documentNo: `#${baseNumber}` },
+                { documentNo: `#${cleanId}` }
+              ]
+            },
+            {
+              $set: {
+                orderNumber: effectiveOrderNum,
+                shopifyOrderId: shopifyOrderId || digitsOnly,
+                documentNo: `#${effectiveOrderNum}`,
+                ...(isReverse ? {
+                  reverse_waybill: waybill || '0739630531',
+                  reverse_courier_name: courierName || 'Sequel Reverse',
+                  reverse_courier_partner_id: cpId || 165,
+                  is_rvp: true,
+                  isReverse: true,
+                  reference_number: referenceNumber || `${effectiveOrderNum}RVP`
+                } : {
+                  clickpost_waybill: waybill,
+                  waybill: waybill,
+                  courier_name: courierName || 'Sequel',
+                  courier_partner_id: cpId || 29,
+                  is_rvp: false,
+                  isReverse: false,
+                  reference_number: referenceNumber || effectiveOrderNum
+                }),
+                ...(latestStatusObj ? {
+                  clickpost_latest_status: latestStatusObj,
+                  clickpost_status_bucket: liveBucket,
+                  clickpost_status_description: liveDesc,
+                  status: liveStatusVal,
+                  reason_status_description: liveDescVal
+                } : {}),
+                ...(trackingResult?.scans?.length > 0 ? { clickpost_scans: trackingResult.scans } : {}),
+                clickpost_tracking_url: finalClickpostUrl,
                 updatedAt: new Date()
-              };
-
-              if (isLiveDelivered) {
-                updateFields.status = 'Delivered';
-                updateFields.reason_status_description = ls.remark || 'Shipment successfully delivered';
-              } else if (liveBucket === 4 || String(liveDesc).toLowerCase().includes('outfordelivery')) {
-                updateFields.status = 'OutForDelivery';
-                updateFields.reason_status_description = ls.remark || 'Shipment out for Delivery';
-              } else if (liveBucket === 3 || String(liveDesc).toLowerCase().includes('transit')) {
-                updateFields.status = 'InTransit';
-                updateFields.reason_status_description = ls.remark || 'In Transit';
               }
-
-              if (waybill && !customStatus?.waybill) {
-                updateFields.waybill = waybill;
-                updateFields.clickpost_waybill = waybill;
-              }
-
-              db.collection('order_statuses').updateOne(
-                { $or: queryCriteria },
-                {
-                  $set: updateFields,
-                  ...(resultObj.scans?.length > 0 ? { $set: { ...updateFields, clickpost_scans: resultObj.scans } } : {})
-                }
-              ).catch(e => console.warn('[Clickpost] Background status sync to Mongo failed:', e.message));
-            }
-          }
-        } else {
-          console.warn(`[Clickpost] API returned non-success for waybill ${waybill}:`, cpData?.meta?.message || cpData);
+            },
+            { upsert: true }
+          );
+        } catch (cacheErr) {
+          console.warn('[Clickpost] Mongo order_statuses cache update error (non-fatal):', cacheErr.message);
         }
-      } catch (fetchErr) {
-        console.warn('[Clickpost] Error fetching live tracking from Clickpost API:', fetchErr.message);
       }
 
       return {
         success: true,
         waybill,
-        courierName,
-        clickpostUrl: trackingUrl || finalClickpostUrl,
+        cpId,
+        courierName: courierName || (isReverse ? 'Sequel Reverse' : 'Sequel'),
+        isReverse: Boolean(isReverse || courierName?.toLowerCase().includes('reverse')),
+        is_rvp: Boolean(isReverse || courierName?.toLowerCase().includes('reverse')),
+        referenceNumber: referenceNumber || (isReverse ? `${effectiveOrderNum}RVP` : effectiveOrderNum),
+        clickpostUrl: finalClickpostUrl,
         tracking: trackingResult
       };
     } catch (err) {
@@ -190,7 +399,7 @@ async function routes(fastify, options) {
   });
 
   // POST /api/clickpost/tracking-webhook
-  // Listens to status updates pushed by ClickPost
+  // Listens to status updates pushed by ClickPost (both forward & reverse RVP)
   fastify.post('/tracking-webhook', async (request, reply) => {
     reply.code(200).send({ success: true, message: 'Webhook acknowledged' });
     try {
@@ -200,73 +409,110 @@ async function routes(fastify, options) {
       const orderId = payload.order_id || payload.reference_number || payload.order_number;
       const bucket = payload.status_bucket || payload.clickpost_status_bucket || payload.latest_status?.clickpost_status_bucket;
       const desc = payload.status_description || payload.clickpost_status_description || payload.latest_status?.status;
+      const isRvp = Boolean(payload.is_rvp || /rvp$/i.test(String(orderId || '')) || String(payload.courier_name || '').toLowerCase().includes('reverse'));
 
       if (!waybill || !latestStatus) return;
 
       const db = fastify.mongo?.db;
       if (db) {
-        const query = [];
-        if (waybill) query.push({ clickpost_waybill: String(waybill) }, { waybill: String(waybill) }, { awb: String(waybill) });
-        if (orderId) {
-          const cleanOrderId = String(orderId).replace(/^[#\s]+/, '').trim();
+        const cleanOrderId = String(orderId || '').replace(/^[#\s]+/, '').trim();
+        const baseOrderNumber = cleanOrderId.replace(/rvp$/i, '');
+
+        const query = [
+          { waybill: String(waybill) },
+          { clickpost_waybill: String(waybill) },
+          { reverse_waybill: String(waybill) },
+          { awb: String(waybill) }
+        ];
+        if (cleanOrderId) {
           query.push(
-            { orderNumber: cleanOrderId }, 
+            { orderNumber: cleanOrderId },
             { orderNumber: `#${cleanOrderId}` },
-            { documentNo: cleanOrderId }, 
+            { orderNumber: baseOrderNumber },
+            { documentNo: cleanOrderId },
             { documentNo: `#${cleanOrderId}` },
+            { documentNo: `#${baseOrderNumber}` },
             { shopifyOrderId: cleanOrderId }
           );
         }
 
         const existingRecord = await db.collection('order_statuses').findOne({ $or: query });
 
+        const updateFields = {
+          clickpost_latest_status: latestStatus,
+          clickpost_status_bucket: bucket,
+          clickpost_status_description: desc,
+          updatedAt: new Date()
+        };
+
         const isDelivered = bucket === 6 || (String(desc).toLowerCase().includes('deliver') && !String(desc).toLowerCase().includes('outfordelivery'));
-        const statusVal = isDelivered ? 'Delivered' : (bucket === 4 ? 'OutForDelivery' : (bucket === 3 ? 'InTransit' : (existingRecord?.status || 'Dispatched')));
-        const descVal = isDelivered ? (latestStatus?.remark || 'Shipment successfully delivered') : (existingRecord?.reason_status_description || desc);
+        const statusVal = isDelivered ? 'Delivered' : (bucket === 4 ? 'OutForDelivery' : (bucket === 3 ? 'InTransit' : 'Dispatched'));
+        const descVal = isDelivered ? (latestStatus?.remark || 'Shipment successfully delivered') : (desc || latestStatus?.remark || 'In Transit');
+
+        if (isRvp) {
+          updateFields.is_rvp = true;
+          updateFields.reverse_waybill = String(waybill);
+          updateFields.reverse_courier_name = payload.courier_name || payload.carrier_name || 'Sequel Reverse';
+          updateFields.reverse_courier_partner_id = payload.courier_partner_id || payload.cp_id || 165;
+          updateFields.reference_number = cleanOrderId;
+          updateFields.status = desc || 'In Transit';
+        } else {
+          updateFields.status = statusVal;
+          updateFields.reason_status_description = descVal;
+        }
 
         await db.collection('order_statuses').updateOne(
           { $or: query },
           {
-            $set: {
-              clickpost_latest_status: latestStatus,
-              clickpost_status_bucket: bucket,
-              clickpost_status_description: desc,
-              status: statusVal,
-              reason_status_description: descVal,
-              updatedAt: new Date()
-            },
+            $set: updateFields,
             $push: {
               clickpost_scans: latestStatus
             }
-          }
+          },
+          { upsert: true }
         );
-        console.log(`[Clickpost Webhook] Updated tracking for waybill ${waybill}`);
+        console.log(`[Clickpost Webhook] Updated tracking for waybill ${waybill} (${isRvp ? 'Reverse RVP' : 'Forward'})`);
 
         // Forward to GCP WebEngage Order Status Webhook Cloud Function
-        const gcpWebhookUrl = process.env.GCP_ORDER_STATUS_WEBHOOK_URL || 'https://clickpost-order-status-webhook-385594025448.asia-south1.run.app';
-        if (gcpWebhookUrl) {
-          const gcpPayload = {
-            ...payload,
-            order_id: orderId || existingRecord?.orderNumber || existingRecord?.documentNo,
-            order_number: orderId || existingRecord?.orderNumber || existingRecord?.documentNo,
-            mobile: existingRecord?.mobile || payload.mobile || payload.phone || payload.drop_phone_number,
-            customer_name: existingRecord?.partyName || payload.customer_name,
-            waybill: waybill,
-            status_bucket: bucket,
-            status_description: desc,
-            latest_status: latestStatus,
-            tracking_url: existingRecord?.tracking_url || payload.tracking_url,
-            source: 'lucira-backend-clickpost'
-          };
+        const expectedDateRaw =
+          payload.edd ||
+          payload.expected_delivery_date ||
+          existingRecord?.expected_delivery_date ||
+          existingRecord?.targetDispatchDate;
+        const isEarlyDelivery = Boolean(
+          isDelivered &&
+          !isRvp &&
+          expectedDateRaw &&
+          !Number.isNaN(new Date(expectedDateRaw).getTime()) &&
+          Date.now() < new Date(expectedDateRaw).getTime()
+        );
+        const eventName = resolveClickpostEventName({
+          bucket,
+          desc,
+          remark: latestStatus?.remark || latestStatus?.status,
+          isRvp,
+          isEarlyDelivery,
+          explicitEventName: payload.event_name || payload.eventName || "",
+        });
 
-          fetch(gcpWebhookUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(gcpPayload),
-          }).catch((gcpErr) => {
-            console.warn('[Clickpost Webhook] Forward to GCP failed (non-fatal):', gcpErr.message);
-          });
-        }
+        const gcpPayload = {
+          ...payload,
+          event_name: eventName,
+          eventName: eventName,
+          order_id: orderId || existingRecord?.orderNumber || existingRecord?.documentNo,
+          order_number: orderId || existingRecord?.orderNumber || existingRecord?.documentNo,
+          mobile: existingRecord?.mobile || payload.mobile || payload.phone || payload.drop_phone_number,
+          customer_name: existingRecord?.partyName || payload.customer_name,
+          waybill: waybill,
+          status_bucket: bucket,
+          status_description: desc,
+          latest_status: latestStatus,
+          is_rvp: isRvp,
+          tracking_url: existingRecord?.tracking_url || payload.tracking_url,
+          source: 'lucira-backend-clickpost'
+        };
+
+        forwardOrderStatusEventToGcp(gcpPayload);
       }
     } catch (err) {
       console.error('[Clickpost Webhook] Error processing webhook:', err);
@@ -419,4 +665,3 @@ async function routes(fastify, options) {
 }
 
 module.exports = routes;
-

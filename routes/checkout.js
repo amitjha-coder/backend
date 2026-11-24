@@ -2879,6 +2879,29 @@ async function routes(fastify, options) {
             }
           }
         );
+        if (orderRecord?.paymentMethod?.type === "partial_cod" || orderRecord?.isPartialCod) {
+          const { forwardOrderStatusEventToGcp } = require('../lib/clickpostEvents');
+          forwardOrderStatusEventToGcp({
+            event_name: "Payment Failure for COD order",
+            eventName: "Payment Failure for COD order",
+            order_id: merchantOrderId,
+            order_number: merchantOrderId,
+            mobile:
+              orderRecord?.shippingAddress?.phone ||
+              orderRecord?.customer?.phone ||
+              orderRecord?.billingAddress?.phone ||
+              "",
+            customer_name:
+              orderRecord?.shippingAddress?.name ||
+              [orderRecord?.customer?.firstName, orderRecord?.customer?.lastName].filter(Boolean).join(" ") ||
+              "",
+            amount: orderRecord?.paymentMethod?.grandTotal || orderRecord?.amount,
+            prepaid_amount: orderRecord?.paymentMethod?.prepaidAmount,
+            cod_amount: orderRecord?.paymentMethod?.codAmount,
+            status_description: phonepeStatus.responseDescription || "Payment Failure for COD order",
+            source: "lucira-backend-checkout-cod-failure",
+          });
+        }
         return {
           success: false,
           state: "FAILED",
@@ -2995,6 +3018,30 @@ async function routes(fastify, options) {
   //   fastify.log.info('Received Shopify webhook in backend');
   //   return { success: true };
   // });
+
+  // POST /api/payment/cod-failure
+  fastify.post('/payment/cod-failure', async (request, reply) => {
+    try {
+      const body = request.body || {};
+      const { forwardOrderStatusEventToGcp } = require('../lib/clickpostEvents');
+      await forwardOrderStatusEventToGcp({
+        event_name: "Payment Failure for COD order",
+        eventName: "Payment Failure for COD order",
+        order_id: body.order_id || body.orderId || "",
+        order_number: body.order_number || body.orderId || "",
+        mobile: body.mobile || body.phone || "",
+        customer_name: body.customer_name || body.customerName || "",
+        amount: body.amount || 0,
+        prepaid_amount: body.prepaid_amount || 0,
+        cod_amount: body.cod_amount || 0,
+        status_description: body.reason || "Payment Failure for COD order",
+        source: "lucira-frontend-cod-failure",
+      });
+      return { success: true };
+    } catch (error) {
+      return reply.code(500).send({ error: error.message });
+    }
+  });
 
   // POST /api/nector/checkout
   fastify.post('/nector/checkout', async (request, reply) => {
