@@ -24,6 +24,14 @@ const uniqueReceipt = (prefix) => `${prefix}_${Date.now().toString(36)}`.slice(-
 // PRD v2.0 BR-3: Lock & Key needs a product value of at least this much (product page uses the same).
 const DGRP_MIN_PRICE = 20000;
 
+// A checkout's locked rate / pre-close quote is only honoured for this long, so nobody can hold a
+// quote open and pay only if gold moves their way. Checkout itself closes after 15 minutes
+// (Razorpay `timeout` in the website); this is the server-side backstop.
+const ORDER_TTL_MS = 30 * 60 * 1000;
+// A verify that claimed a payment but died mid-way (crash, restart) can be retried after this.
+const CLAIM_LEASE_MS = 2 * 60 * 1000;
+const isExpired = (createdAt) => Boolean(createdAt) && Date.now() - new Date(createdAt).getTime() > ORDER_TTL_MS;
+
 const IST_OFFSET_MS = (5 * 60 + 30) * 60 * 1000;
 /**
  * `date` plus `months` on the IST calendar, keeping the day of month but clamping it to the
@@ -566,14 +574,31 @@ module.exports = async function (fastify) {
           message: 'Lock & Key plan successfully enrolled!',
         };
       }
-      // Claim the pending order so two requests at once cannot both run the Shopify steps.
+      // An expired checkout is not honoured (no holding a locked rate open); the captured payment
+      // is flagged so the team can refund it or contact the customer.
+      if (isExpired(pendingOrder.created_at)) {
+        await db.collection('dgrp_pending_orders').updateOne(
+          { razorpay_order_id },
+          { $set: { needs_review: true, review_reason: 'Paid after the checkout expired', razorpay_payment_id, flagged_at: new Date() } }
+        );
+        return reply.code(409).send({ error: 'This checkout expired before the payment was confirmed. Your payment is safe: our team will refund it or contact you.' });
+      }
+
+      // Claim the pending order so two requests at once cannot both run the Shopify steps. The
+      // claim is a short lease: if a verify dies mid-way, a retry can take over after CLAIM_LEASE_MS.
       const claim = await db.collection('dgrp_pending_orders').updateOne(
-        { razorpay_order_id, consumed_at: { $exists: false } },
+        { razorpay_order_id, $or: [{ consumed_at: { $exists: false } }, { consumed_at: { $lt: new Date(Date.now() - CLAIM_LEASE_MS) } }] },
         { $set: { consumed_at: new Date(), razorpay_payment_id } }
       );
       if (claim.modifiedCount !== 1) {
         return reply.code(409).send({ error: 'This payment is already being processed. Please refresh in a moment.' });
       }
+      // If anything below fails, release the claim so the customer's retry can finish the booking.
+      const releaseClaim = (err) => db.collection('dgrp_pending_orders').updateOne(
+        { razorpay_order_id },
+        { $unset: { consumed_at: '' }, $set: { last_error: String(err?.message || err), last_error_at: new Date() } }
+      ).catch(() => {});
+      try {
 
       const tenure = Number(pendingOrder.tenure_months) || (pendingOrder.is_diamond ? 6 : 3);
       const price = Number(pendingOrder.product_price || 0);
@@ -675,7 +700,7 @@ module.exports = async function (fastify) {
                 },
                 paymentMethodName: `Razorpay DGRP 10% Advance (${razorpay_payment_id})`,
                 processedAt: new Date().toISOString(),
-              }, "2026-01");
+              }, { apiVersion: "2026-01" });
             } catch (manualPayErr) {
               request.log.warn('GraphQL orderCreateManualPayment failed, trying REST:', manualPayErr.message);
               const numericOrderId = getNumericShopifyId(completedOrder.id);
@@ -758,6 +783,12 @@ module.exports = async function (fastify) {
         shopify_draft_order_id: draftId,
         shopify_order_id: shopifyOrder?.id || null,
         shopify_order_name: shopifyOrder?.name || null,
+        // Visible to the team when the Shopify order step failed (the plan itself is still saved).
+        shopify_sync: shopifyOrder ? null : {
+          needs_review: true,
+          reason: draftId ? 'Shopify draft order could not be completed' : 'No Shopify draft order was created',
+          at: new Date(),
+        },
         customer: {
           user_id: customerObj.user_id || customerObj.id || null,
           email: customerObj.email || shippingAddress.email || '',
@@ -851,9 +882,13 @@ module.exports = async function (fastify) {
         shopify_order_name: shopifyOrder?.name || null,
         message: 'Lock & Key plan successfully enrolled!'
       };
+      } catch (workErr) {
+        await releaseClaim(workErr);
+        throw workErr;
+      }
     } catch (error) {
       request.log.error(error);
-      return reply.code(500).send({ error: error.message || 'Failed to verify and save plan' });
+      return reply.code(500).send({ error: 'Your payment was received but the plan could not be saved yet. Please try again in a moment; if it keeps failing, contact support.' });
     }
   });
 
@@ -862,7 +897,10 @@ module.exports = async function (fastify) {
     if (!Array.isArray(plans) || plans.length === 0 || !db) return plans;
 
     // Filter plans that have a shopify_order_id and are not already marked 'cancelled'
-    const toCheck = plans.filter(p => p.shopify_order_id && p.financials?.status !== 'cancelled');
+    // Only plans that are still open (not cancelled, dispatched or delivered) follow a Shopify
+    // cancellation; this also keeps the Shopify lookups to the plans that matter.
+    const SYNCABLE = ['active', 'completed', 'pre_closed'];
+    const toCheck = plans.filter(p => p.shopify_order_id && SYNCABLE.includes(p.financials?.status));
     if (toCheck.length === 0) return plans;
 
     try {
@@ -1040,6 +1078,44 @@ module.exports = async function (fastify) {
     return { ok: true, order: await res.json() };
   }
 
+  // Best effort: record an installment / pre-close payment on the plan's Shopify order so its
+  // financial status follows the plan. Failures are noted on the plan, never block the customer.
+  async function recordShopifyPayment(db, plan, amount, label, paymentId) {
+    if (!plan?.shopify_order_id) return;
+    try {
+      const res = await shopifyAdminFetch(`
+        mutation orderCreateManualPayment($id: ID!, $amount: MoneyInput, $paymentMethodName: String, $processedAt: DateTime) {
+          orderCreateManualPayment(id: $id, amount: $amount, paymentMethodName: $paymentMethodName, processedAt: $processedAt) {
+            order { id displayFinancialStatus }
+            userErrors { field message }
+          }
+        }
+      `, {
+        id: plan.shopify_order_id,
+        amount: { amount: asMoney(amount), currencyCode: 'INR' },
+        paymentMethodName: `Razorpay DGRP ${label} (${paymentId})`,
+        processedAt: new Date().toISOString(),
+      }, { apiVersion: '2026-01' });
+      const errs = res?.orderCreateManualPayment?.userErrors || [];
+      if (errs.length) throw new Error(errs.map((e) => e.message).join('; '));
+    } catch (err) {
+      await db.collection('dgrp_plans').updateOne(
+        { _id: plan._id },
+        { $push: { shopify_payment_sync_errors: { label, amount, payment_id: paymentId, error: String(err?.message || err), at: new Date() } } }
+      ).catch(() => {});
+    }
+  }
+
+  // Claim filter for a payment order: unused, or claimed by a verify that died (lease expired).
+  const claimable = (razorpay_order_id) => ({
+    razorpay_order_id,
+    $or: [{ consumed_at: { $exists: false } }, { consumed_at: { $lt: new Date(Date.now() - CLAIM_LEASE_MS) } }],
+  });
+  const releasePaymentClaim = (db, razorpay_order_id, err) => db.collection('dgrp_payment_orders').updateOne(
+    { razorpay_order_id },
+    { $unset: { consumed_at: '' }, $set: { last_error: String(err?.message || err), last_error_at: new Date() } }
+  ).catch(() => {});
+
   // Marks a captured payment that could not be applied, so the team can resolve it by hand.
   async function flagPaymentForReview(db, razorpay_order_id, reason) {
     await db.collection('dgrp_payment_orders').updateOne(
@@ -1067,6 +1143,18 @@ module.exports = async function (fastify) {
       const ins = plan.installments?.find(i => Number(i.installment_number) === n);
       if (!ins || n < 1) return reply.code(404).send({ error: 'Installment not found' });
       if (ins.status !== 'pending') return reply.code(400).send({ error: 'This installment is already paid' });
+
+      // Reuse an open order for this installment, so a customer never has two to pay.
+      const open = await db.collection('dgrp_payment_orders').findOne({
+        kind: 'installment', plan_id: String(plan._id), installment_number: n,
+        consumed_at: { $exists: false }, created_at: { $gt: new Date(Date.now() - ORDER_TTL_MS) },
+      });
+      if (open) {
+        return {
+          key: keyId, orderId: open.razorpay_order_id, amount: open.amount_subunits, currency: 'INR',
+          plan_id: String(plan._id), installment_number: n, amount_in_rupees: open.amount, label: ins.label,
+        };
+      }
 
       const amountInSubunits = toSubunits(ins.amount);
       const receiptId = uniqueReceipt(`dgrp_emi_${plan.plan_code}_${n}`);
@@ -1138,28 +1226,34 @@ module.exports = async function (fastify) {
         };
       }
 
-      // Each payment order can be used once.
+      // Each payment order can be used once (lease: a verify that died can be retried).
       const claim = await db.collection('dgrp_payment_orders').updateOne(
-        { razorpay_order_id, consumed_at: { $exists: false } },
+        claimable(razorpay_order_id),
         { $set: { consumed_at: new Date(), razorpay_payment_id } }
       );
       if (claim.modifiedCount !== 1) return reply.code(409).send({ error: 'This payment has already been used' });
 
       // Apply atomically, only to an active plan whose installment is still pending.
       const now = new Date();
-      const upd = await db.collection('dgrp_plans').updateOne(
-        { _id: plan._id, 'financials.status': 'active', installments: { $elemMatch: { installment_number: n, status: 'pending' } } },
-        {
-          $set: {
-            'installments.$.status': 'paid',
-            'installments.$.paid_at': now,
-            'installments.$.razorpay_order_id': razorpay_order_id,
-            'installments.$.razorpay_payment_id': razorpay_payment_id,
-            updated_at: now,
-          },
-          $inc: { 'financials.total_paid': Number(order.amount) },
-        }
-      );
+      let upd;
+      try {
+        upd = await db.collection('dgrp_plans').updateOne(
+          { _id: plan._id, 'financials.status': 'active', installments: { $elemMatch: { installment_number: n, status: 'pending' } } },
+          {
+            $set: {
+              'installments.$.status': 'paid',
+              'installments.$.paid_at': now,
+              'installments.$.razorpay_order_id': razorpay_order_id,
+              'installments.$.razorpay_payment_id': razorpay_payment_id,
+              updated_at: now,
+            },
+            $inc: { 'financials.total_paid': Number(order.amount) },
+          }
+        );
+      } catch (dbErr) {
+        await releasePaymentClaim(db, razorpay_order_id, dbErr); // let the retry apply it
+        throw dbErr;
+      }
       if (upd.matchedCount !== 1) {
         await flagPaymentForReview(db, razorpay_order_id, 'Plan not active or installment not pending at verify');
         return reply.code(409).send({ error: 'Your payment was received but could not be applied to this plan automatically. Our team will contact you.' });
@@ -1172,12 +1266,13 @@ module.exports = async function (fastify) {
       const totalPaid = Number(fresh.financials?.total_paid || 0);
       const pending = Math.max(0, Number(fresh.financials?.original_product_price || 0) - totalPaid);
       const newStatus = allPaid ? 'completed' : 'active';
-      await db.collection('dgrp_plans').updateOne(
+      const statusUpd = await db.collection('dgrp_plans').updateOne(
         { _id: plan._id, 'financials.status': 'active' },
         { $set: { 'financials.amount_pending': pending, 'financials.status': newStatus } }
       );
 
-      // WebEngage: payment received (+ plan completed when this was the last installment)
+      // WebEngage: payment received (+ plan completed when this was the last installment; only the
+      // request that actually moved the plan to completed sends it, so it can't be sent twice)
       const updatedPlan = { ...fresh, financials: { ...fresh.financials, amount_pending: pending, status: newStatus } };
       const paidIns = updatedPlan.installments.find(i => Number(i.installment_number) === n);
       sendDgrpEvent('payment_success', updatedPlan, {
@@ -1186,7 +1281,8 @@ module.exports = async function (fastify) {
         payment_amount: Number(order.amount),
         paid_at: now,
       });
-      if (allPaid) sendDgrpEvent('plan_completed', updatedPlan);
+      if (allPaid && statusUpd.modifiedCount === 1) sendDgrpEvent('plan_completed', updatedPlan);
+      await recordShopifyPayment(db, fresh, Number(order.amount), paidIns?.label || `Installment ${n}`, razorpay_payment_id);
 
       return {
         success: true,
@@ -1276,6 +1372,19 @@ module.exports = async function (fastify) {
       }
       if (q.pending <= 0) return reply.code(400).send({ error: 'Plan is already fully paid' });
 
+      // Reuse an open pre-close order with the same quote, so a customer never has two to pay.
+      const open = await db.collection('dgrp_payment_orders').findOne({
+        kind: 'preclose', plan_id: String(plan._id), amount: q.pending, gold_savings: q.goldSavings,
+        total_paid_at_quote: q.totalPaid, consumed_at: { $exists: false },
+        created_at: { $gt: new Date(Date.now() - ORDER_TTL_MS) },
+      });
+      if (open) {
+        return {
+          key: keyId, orderId: open.razorpay_order_id, amount: open.amount_subunits, currency: 'INR',
+          plan_id: String(plan._id), pending_amount: q.pending, gold_savings: q.goldSavings, adjusted_price: q.adjustedPrice,
+        };
+      }
+
       const amountInSubunits = toSubunits(q.pending);
       const receiptId = uniqueReceipt(`dgrp_preclose_${plan.plan_code}`);
       const rz = await createRazorpayOrder(amountInSubunits, receiptId, {
@@ -1340,15 +1449,23 @@ module.exports = async function (fastify) {
         return { success: true, message: 'Plan successfully pre-closed at lowest gold rate!', status: plan.financials?.status };
       }
 
+      // A pre-close quote is only honoured for ORDER_TTL_MS (no paying a stale low-rate quote later).
+      if (isExpired(order.created_at)) {
+        await flagPaymentForReview(db, razorpay_order_id, 'Pre-close paid after the quote expired');
+        return reply.code(409).send({ error: 'This pre-close quote expired before the payment was confirmed. Your payment is safe: our team will contact you.' });
+      }
+
       const claim = await db.collection('dgrp_payment_orders').updateOne(
-        { razorpay_order_id, consumed_at: { $exists: false } },
+        claimable(razorpay_order_id),
         { $set: { consumed_at: new Date(), razorpay_payment_id } }
       );
       if (claim.modifiedCount !== 1) return reply.code(409).send({ error: 'This payment has already been used' });
 
       // Apply atomically, only if the plan is still active and nothing was paid since the quote.
       const now = new Date();
-      const upd = await db.collection('dgrp_plans').updateOne(
+      let upd;
+      try {
+      upd = await db.collection('dgrp_plans').updateOne(
         { _id: plan._id, 'financials.status': 'active', 'financials.total_paid': Number(order.total_paid_at_quote) },
         {
           $set: {
@@ -1371,6 +1488,10 @@ module.exports = async function (fastify) {
         },
         { arrayFilters: [{ 'p.status': 'pending' }] }
       );
+      } catch (dbErr) {
+        await releasePaymentClaim(db, razorpay_order_id, dbErr); // let the retry apply it
+        throw dbErr;
+      }
       if (upd.matchedCount !== 1) {
         await flagPaymentForReview(db, razorpay_order_id, 'Plan not active or balance changed since the pre-close quote');
         return reply.code(409).send({ error: 'Your payment was received but the plan could not be pre-closed automatically. Our team will contact you.' });
@@ -1384,6 +1505,7 @@ module.exports = async function (fastify) {
         closing_gold_rate: order.closing_gold_rate,
         paid_at: now,
       });
+      await recordShopifyPayment(db, fresh, Number(order.amount), 'Pre-closure', razorpay_payment_id);
 
       return {
         success: true,
@@ -1431,6 +1553,8 @@ module.exports = async function (fastify) {
       const completedPlans = await plansCollection.countDocuments({ 'financials.status': 'completed' });
       const preclosedPlans = await plansCollection.countDocuments({ 'financials.status': 'pre_closed' });
       const cancelledPlans = await plansCollection.countDocuments({ 'financials.status': 'cancelled' });
+      const dispatchedPlans = await plansCollection.countDocuments({ 'financials.status': 'dispatched' });
+      const deliveredPlans = await plansCollection.countDocuments({ 'financials.status': 'delivered' });
 
       const aggregation = await plansCollection.aggregate([
         {
@@ -1460,6 +1584,8 @@ module.exports = async function (fastify) {
         completed_plans: completedPlans,
         preclosed_plans: preclosedPlans,
         cancelled_plans: cancelledPlans,
+        dispatched_plans: dispatchedPlans,
+        delivered_plans: deliveredPlans,
         total_locked_value: stats.totalLockedValue,
         total_advance_collected: stats.totalAdvanceCollected,
         total_collected: stats.totalCollected,
@@ -1487,12 +1613,13 @@ module.exports = async function (fastify) {
       const query = {};
 
       if (status && status !== 'all') {
-        query['financials.status'] = status;
+        query['financials.status'] = String(status);
       }
 
-      if (search && search.trim()) {
-        const s = search.trim();
-        const cleanS = s.replace(/^[#\s]+/, '');
+      if (search && String(search).trim()) {
+        // Escape the search text so it is matched literally (no regex injection / ReDoS).
+        const s = String(search).trim().slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const cleanS = String(search).trim().replace(/^[#\s]+/, ''); // exact-match value (not a regex)
         query.$or = [
           { plan_code: { $regex: s, $options: 'i' } },
           { shopify_order_name: { $regex: s, $options: 'i' } },
@@ -1505,14 +1632,16 @@ module.exports = async function (fastify) {
         ];
       }
 
-      const skip = (Math.max(1, Number(page)) - 1) * Number(limit);
+      const lim = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
+      const pg = Math.max(1, parseInt(page, 10) || 1);
+      const skip = (pg - 1) * lim;
 
       const [rawPlans, total] = await Promise.all([
         db.collection('dgrp_plans')
           .find(query)
           .sort({ created_at: -1 })
           .skip(skip)
-          .limit(Number(limit))
+          .limit(lim)
           .toArray(),
         db.collection('dgrp_plans').countDocuments(query)
       ]);
@@ -1522,9 +1651,9 @@ module.exports = async function (fastify) {
       return {
         plans,
         total,
-        page: Number(page),
-        limit: Number(limit),
-        totalPages: Math.ceil(total / Number(limit))
+        page: pg,
+        limit: lim,
+        totalPages: Math.ceil(total / lim)
       };
     } catch (error) {
       request.log.error(error);
@@ -1541,13 +1670,14 @@ module.exports = async function (fastify) {
       const { id } = request.params;
       const { status, note, cancel_reason } = request.body || {};
 
-      // Allowed changes. Dispatch / delivery only once the plan is fully paid (PRD BR-13: hand over
-      // only after full payment); cancelling is not possible once dispatched or already cancelled.
-      const FULLY_PAID = ['completed', 'pre_closed', 'dispatched'];
+      // Allowed changes. Statuses: active -> completed (all installments paid) / pre_closed (paid
+      // early) -> dispatched -> delivered. Dispatch only once fully paid (PRD BR-13: hand over only
+      // after full payment), delivery only after dispatch; "completed" is set by payments, not here.
+      // Cancelling is not possible once dispatched or already cancelled.
       const ALLOWED_FROM = {
         cancelled: ['active', 'completed', 'pre_closed'],
         dispatched: ['completed', 'pre_closed'],
-        completed: FULLY_PAID,
+        delivered: ['dispatched'],
       };
       if (!ALLOWED_FROM[status]) {
         return reply.code(400).send({ error: `Status must be one of: ${Object.keys(ALLOWED_FROM).join(', ')}` });
@@ -1586,7 +1716,9 @@ module.exports = async function (fastify) {
         const from = current.financials?.status || 'unknown';
         const why = status !== 'cancelled' && from === 'active'
           ? 'the plan still has unpaid installments'
-          : `it is ${from.replace('_', '-')}`;
+          : status === 'delivered' && ['completed', 'pre_closed'].includes(from)
+            ? 'it has not been dispatched yet'
+            : `it is ${from.replace('_', '-')}`;
         return reply.code(409).send({ error: `Cannot mark this plan ${status}: ${why}` });
       }
 

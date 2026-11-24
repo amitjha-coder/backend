@@ -27,12 +27,14 @@ Environment variables:
   WEBENGAGE_LICENSE_CODE  required
   WEBENGAGE_API_KEY       required (REST API key, sent as "Authorization: Bearer ...")
   WEBENGAGE_API_HOST      optional, default https://api.in.webengage.com (India data center)
-  DGRP_EVENTS_SECRET      optional but recommended; callers must send it as X-Webhook-Secret
+  DGRP_EVENTS_SECRET      required; callers must send it as X-Webhook-Secret (requests are refused
+                          while it is not set, so nobody can trigger messages through the public URL)
   UPSERT_USER             optional, "false" to skip the users API call (default true)
   WEBENGAGE_EVENT_NAME    optional, default "DGRP Customer Status"
 """
 
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -197,8 +199,14 @@ def dgrp_events(request):
     if request.method != "POST":
         return json_response({"ok": False, "error": "Method not allowed"}, 405)
 
-    secret = os.environ.get("DGRP_EVENTS_SECRET")
-    if secret and request.headers.get("X-Webhook-Secret") != secret:
+    # Fail closed: without a configured secret nobody may send events (they trigger customer
+    # WhatsApp / SMS journeys). Constant-time comparison.
+    secret = os.environ.get("DGRP_EVENTS_SECRET", "")
+    if not secret:
+        log.error("DGRP_EVENTS_SECRET is not configured; refusing request")
+        return json_response({"ok": False, "error": "Events endpoint is not configured"}, 500)
+    provided = request.headers.get("X-Webhook-Secret", "")
+    if not hmac.compare_digest(provided.encode("utf-8"), secret.encode("utf-8")):
         return json_response({"ok": False, "error": "Unauthorized"}, 401)
 
     if not os.environ.get("WEBENGAGE_LICENSE_CODE") or not os.environ.get("WEBENGAGE_API_KEY"):
