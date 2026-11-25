@@ -17,6 +17,7 @@ const {
   HISTORY_COLLECTION,
   DEFAULT_THEME,
   DEFAULT_CONFIG,
+  DEFAULT_DESKTOP_OVERRIDES,
   LEGACY_PRIZES,
   getConfig,
   saveConfig,
@@ -40,7 +41,11 @@ async function routes(fastify) {
     return { config, publicPreview: toPublic(config) };
   });
 
-  fastify.get('/defaults', async () => ({ theme: DEFAULT_THEME, config: DEFAULT_CONFIG }));
+  // theme.desktop carries the starting desktop overrides, so new themes get them too.
+  fastify.get('/defaults', async () => ({
+    theme: { ...DEFAULT_THEME, desktop: DEFAULT_DESKTOP_OVERRIDES },
+    config: DEFAULT_CONFIG,
+  }));
 
   fastify.post('/admin', async (request, reply) => {
     const body = request.body || {};
