@@ -4,6 +4,7 @@
 
 const { shopifyAdminFetch, shopifyStorefrontFetch } = require('../lib/shopify');
 const { repriceItems, calculateCartTotal, calculateCartQuantity } = require('../lib/cartPricing');
+const { withoutAppRemoved, clearAppRemoved, toIsoOrNull } = require('../lib/appCartRemovals');
 
 async function routes(fastify, options) {
   const collection = fastify.mongo.db.collection('carts');
@@ -259,6 +260,9 @@ async function routes(fastify, options) {
             items: items || [],
             totalAmount: totalAmount || 0,
             totalQuantity: totalQuantity || 0,
+            // When this cart state was written in Mongo. This push runs after customer
+            // lookups, so the app uses it to ignore a snapshot older than its own latest change.
+            cartUpdatedAt: toIsoOrNull(payload.cartUpdatedAt),
             metadata: { ip: payload.ip, customer: updateDoc.customer }
           })
         }).catch(e => console.error("[Sync Postgres] Failed cart sync:", e.message));
@@ -561,7 +565,8 @@ async function routes(fastify, options) {
         items: result.items, 
         totalAmount: result.totalAmount, 
         totalQuantity: result.totalQuantity, 
-        context 
+        context,
+        cartUpdatedAt: result.updatedAt
       });
     }
 
@@ -627,6 +632,12 @@ async function routes(fastify, options) {
       cart.items.unshift({ ...product, quantity: incomingQty, addedAt: new Date() });
     }
 
+    // Added again on the website after being removed in the app: let it back in.
+    clearAppRemoved(cart, [
+      product.variantId,
+      ...(Array.isArray(request.body.products) ? request.body.products.map((p) => p?.variantId) : []),
+    ]);
+
     // The incoming price came from whichever page the customer had open, so
     // re-price before it becomes the cart's stored price. The updateOne below
     // persists the result.
@@ -650,7 +661,8 @@ async function routes(fastify, options) {
       totalQuantity: cart.totalQuantity, 
       context,
       nitroId,
-      ip: request.ip
+      ip: request.ip,
+      cartUpdatedAt: cart.updatedAt
     });
 
     // TRACK ADD TO CART EVENT
@@ -692,7 +704,8 @@ async function routes(fastify, options) {
         totalAmount: cart.totalAmount, 
         totalQuantity: cart.totalQuantity, 
         context,
-        ip: request.ip
+        ip: request.ip,
+        cartUpdatedAt: cart.updatedAt
       });
     }
 
@@ -737,6 +750,7 @@ async function routes(fastify, options) {
         }
 
         if (fNextVid) {
+          clearAppRemoved(cart, [fNextVid]);
           cart.items[itemIndex].variantId = fNextVid;
           cart.items[itemIndex].size = fSize;
           cart.items[itemIndex].price = fPrice;
@@ -774,7 +788,8 @@ async function routes(fastify, options) {
         totalAmount: cart.totalAmount, 
         totalQuantity: cart.totalQuantity, 
         context,
-        ip: request.ip
+        ip: request.ip,
+        cartUpdatedAt: cart.updatedAt
       });
     }
 
@@ -794,6 +809,8 @@ async function routes(fastify, options) {
     const userCart = await collection.findOne(lookupQuery) || { items: [], totalAmount: 0, totalQuantity: 0, context };
 
     if (guestCart && guestCart.items.length > 0) {
+      // The guest added these on the website after logging out, so they are wanted.
+      clearAppRemoved(userCart, guestCart.items.map((gItem) => gItem.variantId));
       guestCart.items.forEach(gItem => {
         const gVid = normalizeVid(gItem.variantId);
         const existing = userCart.items.find(uItem => normalizeVid(uItem.variantId) === gVid);
@@ -834,7 +851,8 @@ async function routes(fastify, options) {
         totalAmount: userCart.totalAmount, 
         totalQuantity: userCart.totalQuantity, 
         context,
-        customer: explicitCustomer
+        customer: explicitCustomer,
+        cartUpdatedAt: userCart.updatedAt
       });
 
       // TRIGGER ATC WEBHOOK FOR ALL ITEMS IN MERGED CART (both older restored items & newly added items)
@@ -868,7 +886,8 @@ async function routes(fastify, options) {
       items: cart.items,
       totalAmount: cart.totalAmount,
       totalQuantity: cart.totalQuantity,
-      context
+      context,
+      cartUpdatedAt: cart.updatedAt
     });
 
     if (cart._id) delete cart._id;
@@ -946,7 +965,11 @@ async function routes(fastify, options) {
       };
     }
 
-    const incomingItemsMapped = items.map(incomingItem => {
+    // /sync is how the storefront copies its Shopify cart lines in (fetchCart auto-heal, login
+    // merge). Lines the shopper removed in the app are stale there, so never copy them back.
+    const allowedItems = withoutAppRemoved(cart, items);
+
+    const incomingItemsMapped = allowedItems.map(incomingItem => {
       const existing = cart.items?.find(i => {
         if (!i.variantId || !incomingItem.variantId) return false;
         return String(i.variantId).toLowerCase() === String(incomingItem.variantId).toLowerCase();
@@ -986,7 +1009,7 @@ async function routes(fastify, options) {
     });
 
     const existingItemsToKeep = (cart.items || []).filter(existing => {
-      return !items.some(inc => {
+      return !allowedItems.some(inc => {
         if (!inc.variantId || !existing.variantId) return false;
         return String(inc.variantId).toLowerCase() === String(existing.variantId).toLowerCase();
       });
@@ -1014,7 +1037,8 @@ async function routes(fastify, options) {
       totalAmount: cart.totalAmount, 
       totalQuantity: cart.totalQuantity, 
       context,
-      ip: request.ip
+      ip: request.ip,
+      cartUpdatedAt: cart.updatedAt
     });
 
     return cart;
