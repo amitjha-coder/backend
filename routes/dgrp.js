@@ -225,7 +225,8 @@ module.exports = async function (fastify) {
           "If the gold rate increases, you pay only the locked rate on the gold weight.",
           "If the gold rate falls below your locked rate, you can pre-close (pay the full balance) and get the lower rate. There is no penalty for early pre-closure.",
           "Missed payment (default): if no payment is made within 31 days of your previous payment, you lose the lower-rate benefit and the gold rate moves up with the market until the end of your plan.",
-          "Cancellation: 10% of the order value is kept as a cancellation fee and the rest is refunded within 10 working days.",
+          "Cancellation: Free cancellation within 48 hours of booking. After 48 hours, 10% of the order value is deducted as a cancellation fee and the remaining paid amount can only be redeemed toward an exchange (no cash refund).",
+          "Exchange only (no refund): Delivered DGRP orders are eligible for exchange only; money-back refunds do not apply.",
           "No interest and no processing fee.",
           "Your jewelry and complimentary Silver Diamond Pendant are dispatched or handed over only after the full amount is paid."
         ]
