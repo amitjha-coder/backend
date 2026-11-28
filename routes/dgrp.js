@@ -800,6 +800,8 @@ module.exports = async function (fastify) {
         shipping_address: {
           delivery_method: shippingAddress.delivery_method || 'delivery',
           is_company: !!shippingAddress.is_company,
+          company: shippingAddress.company || '',
+          gstin: shippingAddress.gstin || '',
           first_name: shippingAddress.first_name || '',
           last_name: shippingAddress.last_name || '',
           address_line: shippingAddress.address_line || shippingAddress.address || '',
