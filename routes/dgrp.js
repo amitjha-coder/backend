@@ -216,7 +216,7 @@ module.exports = async function (fastify) {
         advance_percentage: 10,
         gold_diamond_tenure_months: 6,
         plain_gold_tenure_months: 3,
-        free_gift_title: "Free Diamond Pendant",
+        free_gift_title: "Free Silver Diamond Pendant",
         free_gift_value: 15000,
         // Customer-facing terms, per the Lock & Own PRD v2.0 business rules (BR-1 to BR-13).
         terms: [
@@ -227,7 +227,7 @@ module.exports = async function (fastify) {
           "Missed payment (default): if no payment is made within 31 days of your previous payment, you lose the lower-rate benefit and the gold rate moves up with the market until the end of your plan.",
           "Cancellation: 10% of the order value is kept as a cancellation fee and the rest is refunded within 10 working days.",
           "No interest and no processing fee.",
-          "Your jewelry is dispatched or handed over only after the full amount is paid."
+          "Your jewelry and complimentary Silver Diamond Pendant are dispatched or handed over only after the full amount is paid."
         ]
       };
 
@@ -347,18 +347,18 @@ module.exports = async function (fastify) {
         draftLineItem.title = product?.title || "Jewelry Item";
       }
 
-      // Free Diamond Pendant allocated with DGRP
+      // Free Silver Diamond Pendant allocated with DGRP
       const freeGiftLineItem = {
-        title: "Free Diamond Pendant (Lock & Key)",
+        title: "Free Silver Diamond Pendant (Lock & Key)",
         quantity: 1,
         originalUnitPrice: "0.00",
         appliedDiscount: {
-          title: "Free Diamond Pendant (Lock & Key)",
+          title: "Free Silver Diamond Pendant (Lock & Key)",
           value: 100,
           valueType: "PERCENTAGE",
         },
         customAttributes: [
-          { key: "_DGRP Benefit", value: "Free Diamond Pendant" },
+          { key: "_DGRP Benefit", value: "Free Silver Diamond Pendant" },
           { key: "Worth", value: "₹15,000" },
         ],
       };
@@ -846,7 +846,7 @@ module.exports = async function (fastify) {
         },
         free_gift: {
           eligible: true,
-          title: 'Free Diamond Pendant',
+          title: 'Free Silver Diamond Pendant',
           value: 15000,
           status: 'allocated'
         },
