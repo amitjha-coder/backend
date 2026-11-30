@@ -7,6 +7,7 @@ const crypto = require('crypto');
 const { shopifyAdminFetch, shopifyStorefrontFetch, shopifyAdminRestFetch } = require('../lib/shopify');
 const { getRewardConfig, drawPrize, findPrize, findCustomerReward, saveCustomerPrize, toRewardPayload } = require('../lib/signupRewards');
 const { saveOptiPhoenix } = require('../lib/optiphoenix');
+const { deviceFields } = require('../lib/device');
 
 function formatMobile(raw) {
   if (!raw) return "";
@@ -79,6 +80,7 @@ async function routes(fastify, options) {
           duration, // in seconds
           timestamp: new Date(),
           ip: request.ip,
+          ...deviceFields(request), // device: desktop / mobile / tablet / app
           ...extra
         };
 
