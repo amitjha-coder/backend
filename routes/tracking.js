@@ -1,3 +1,5 @@
+const { deviceFields } = require('../lib/device');
+
 async function routes(fastify, options) {
   fastify.post('/', async (request, reply) => {
     const { event, page, sessionId, anonymousId, customerId, productId, variantId, productTitle, price, quantity, metadata, email, mobile } = request.body;
@@ -13,6 +15,9 @@ async function routes(fastify, options) {
       // 3. try_at_home_click
       const mongoExcludedEvents = ['product_view', 'scheme_view', 'try_at_home_click'];
       const normalizedEvent = String(event).toLowerCase().trim().replace(/[-\s]/g, '_');
+      // Beacons come straight from the shopper's browser (sendBeacon / fetch),
+      // so the User-Agent is theirs.
+      const { device, userAgent } = deviceFields(request);
 
       if (!mongoExcludedEvents.includes(normalizedEvent)) {
         const trackingCollection = fastify.mongo.db.collection('user_tracking');
@@ -29,7 +34,9 @@ async function routes(fastify, options) {
           quantity: quantity || 0,
           metadata: { ...metadata, email, mobile },
           timestamp: new Date(),
-          ip: request.ip
+          ip: request.ip,
+          device,
+          userAgent
         });
       }
 
@@ -58,7 +65,7 @@ async function routes(fastify, options) {
             image: request.body.image || null,
             handle: request.body.handle || null,
             category: request.body.category || null,
-            deviceType: request.body.deviceType || null,
+            deviceType: request.body.deviceType || device,
           }
         })
       }).catch(e => console.error("[Sync Postgres] Failed tracking sync:", e.message));

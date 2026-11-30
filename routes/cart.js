@@ -4,6 +4,7 @@
 
 const { shopifyAdminFetch, shopifyStorefrontFetch } = require('../lib/shopify');
 const { repriceItems, calculateCartTotal, calculateCartQuantity } = require('../lib/cartPricing');
+const { deviceFields } = require('../lib/device');
 
 async function routes(fastify, options) {
   const collection = fastify.mongo.db.collection('carts');
@@ -83,7 +84,8 @@ async function routes(fastify, options) {
         variantId: payload.product?.variantId || 'unknown',
         sourcePage,
         timestamp: new Date(),
-        ip: request.ip
+        ip: request.ip,
+        ...deviceFields(request)
       });
 
       // 🔥 Dual-write to Postgres via Internal Sync API
