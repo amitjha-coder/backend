@@ -420,7 +420,7 @@ async function routes(fastify, options) {
 
       // When type is ALL, run parallel queries: activity rows + fast popup aggregation
       if (isAll) {
-        const [tracking, totalViewsAgg, uniqueSessionsAgg] = await Promise.all([
+        const [tracking, totalViewsAgg, uniqueSessionsAgg, scratchDeviceAgg] = await Promise.all([
           collection.find(query)
             .sort({ timestamp: -1 })
             .limit(limit)
@@ -459,6 +459,15 @@ async function routes(fastify, options) {
                 uniqueSessions: { $sum: 1 }
               }
             }
+          ]).toArray(),
+
+          // Scratch-card views by device (lib/device.js): sessions shown the
+          // card and total views. Views logged before device tracking count
+          // as 'unknown'.
+          collection.aggregate([
+            { $match: { type: { $in: ['scratch_card_view', 'SCRATCH_CARD_VIEW'] }, ...dateMatch } },
+            { $group: { _id: { device: { $ifNull: ['$device', 'unknown'] }, sessionId: '$sessionId' }, views: { $sum: 1 } } },
+            { $group: { _id: '$_id.device', sessions: { $sum: 1 }, views: { $sum: '$views' } } }
           ]).toArray()
         ]);
 
@@ -544,7 +553,11 @@ async function routes(fastify, options) {
             others: othersViewOnly,
             totalSessions,
             convertedSessions: totalConverted
-          }
+          },
+          // { desktop: { sessions, views }, mobile: {...}, tablet, app, unknown }
+          scratchByDevice: Object.fromEntries(
+            scratchDeviceAgg.map((x) => [x._id || 'unknown', { sessions: x.sessions, views: x.views }])
+          )
         };
 
         console.log('Results Found:', tracking.length, 'Popup Stats:', popupStats);
