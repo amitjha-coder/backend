@@ -1010,7 +1010,7 @@ async function routes(fastify, options) {
 
   // POST /api/settings/product-discounts/:id/occasion-sync
   // Dashboard "Sync customers" — opens/closes today's birthday or anniversary
-  // windows for one rule immediately instead of waiting for 03:15 IST. Waits
+  // windows for one rule immediately instead of waiting for 09:00 IST. Waits
   // for the sweep (it reads every customer's dates from Shopify), then returns
   // the refreshed rule.
   fastify.post('/product-discounts/:id/occasion-sync', async (request, reply) => {
