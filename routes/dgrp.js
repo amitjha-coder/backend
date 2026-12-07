@@ -216,18 +216,20 @@ module.exports = async function (fastify) {
         advance_percentage: 10,
         gold_diamond_tenure_months: 6,
         plain_gold_tenure_months: 3,
+        grace_period_days: 10,
         free_gift_title: "Free Silver Diamond Pendant",
-        free_gift_value: 15000,
+        free_gift_value: 10000,
         // Customer-facing terms, per the Lock & Own PRD v2.0 business rules (BR-1 to BR-13).
         terms: [
           "Pay 10% of the order value today to book the selected piece and lock today's gold rate.",
-          "Pay the balance within 3 months for gold jewelry or 6 months for diamond jewelry. At least one payment must be made within 31 days of your previous payment.",
+          "Pay the balance within 3 months for gold jewelry or 6 months for diamond jewelry. Each monthly installment includes a 10-day grace period from its due date.",
           "If the gold rate increases, you pay only the locked rate on the gold weight.",
           "If the gold rate falls below your locked rate, you can pre-close (pay the full balance) and get the lower rate. There is no penalty for early pre-closure.",
-          "Missed payment (default): if no payment is made within 31 days of your previous payment, you lose the lower-rate benefit and the gold rate moves up with the market until the end of your plan.",
-          "Cancellation: Free cancellation within 48 hours of booking. After 48 hours, 10% of the order value is deducted as a cancellation fee and the remaining paid amount can only be redeemed toward an exchange (no cash refund).",
-          "Exchange only (no refund): Delivered DGRP orders are eligible for exchange only; money-back refunds do not apply.",
+          "Missed payment (defaulter): if an installment is not paid within the 10-day grace period after its due date, you are marked as a defaulter, the lower-rate benefit will not apply, and the higher of your locked rate or the current gold rate on the day of payment will apply.",
+          "Cancellation: Free cancellation within 48 hours of booking. After 48 hours, 10% of the order value is deducted as a cancellation fee and the remaining paid amount will be refunded.",
+          "Exchange only (no refund): After plan completion and delivery, DGRP orders are eligible for exchange only; money-back refunds do not apply.",
           "No interest and no processing fee.",
+          "The Lock & Key plan is linked to the selected jewelry product and cannot be modified or transferred unless expressly permitted by Lucira.",
           "Your jewelry and complimentary Silver Diamond Pendant are dispatched or handed over only after the full amount is paid."
         ]
       };
@@ -1028,16 +1030,32 @@ module.exports = async function (fastify) {
         const rateDiff = todayRate && lockedRate ? todayRate - lockedRate : 0;
         const metalWeight = Number(p.product?.metal_weight || 0);
 
-        // If today rate is LOWER: Customer can save if they pre-close
+        // If today rate is LOWER: Customer can save if they pre-close (unless defaulted)
         // If today rate is HIGHER: Customer has already protected/saved that much!
+        const planDefaulted = isPlanDefaulted(p);
         const protectedBenefitPerGm = rateDiff > 0 ? rateDiff : 0;
-        const potentialSavingsIfPreclosed = rateDiff < 0 ? Math.round(Math.abs(rateDiff) * metalWeight) : 0;
+        const potentialSavingsIfPreclosed = !planDefaulted && rateDiff < 0 ? Math.round(Math.abs(rateDiff) * metalWeight) : 0;
+
+        const decoratedInstallments = Array.isArray(p.installments)
+          ? p.installments.map((ins) => {
+              if (ins.status !== 'pending' || Number(ins.installment_number) < 1) return ins;
+              const q = computeInstallmentPayable(p, ins, todayRate);
+              return {
+                ...ins,
+                is_defaulter: q.isDefaulter,
+                payable_amount: q.payableAmount,
+                default_rate_surcharge: q.defaultRateSurcharge,
+                applied_gold_rate: q.appliedGoldRate,
+              };
+            })
+          : p.installments;
 
         // Next pending installment
-        const nextPending = p.installments?.find(ins => ins.status === 'pending') || null;
+        const nextPending = decoratedInstallments?.find(ins => ins.status === 'pending') || null;
 
         return {
           ...p,
+          installments: decoratedInstallments,
           live_metrics: {
             today_gold_rate: todayRate,
             locked_gold_rate: lockedRate,
@@ -1127,6 +1145,60 @@ module.exports = async function (fastify) {
     ).catch(() => {});
   }
 
+  const DGRP_GRACE_DAYS = (() => {
+    const g = Number.parseInt(process.env.DGRP_GRACE_DAYS ?? '10', 10);
+    return Number.isFinite(g) && g >= 0 ? g : 10;
+  })();
+
+  function isPlanDefaulted(plan, now = new Date()) {
+    const list = Array.isArray(plan?.installments) ? plan.installments : [];
+    return list.some((ins) => {
+      if (Number(ins?.installment_number) < 1) return false;
+      if (ins.is_defaulter) return true;
+      if (ins.status === 'pending' && ins.due_date) {
+        const graceEnd = new Date(ins.due_date);
+        graceEnd.setDate(graceEnd.getDate() + DGRP_GRACE_DAYS);
+        graceEnd.setHours(23, 59, 59, 999);
+        return !Number.isNaN(graceEnd.getTime()) && now.getTime() > graceEnd.getTime();
+      }
+      return false;
+    });
+  }
+
+  // Computes the payable amount for a monthly installment:
+  // - Within due_date + 10-day grace period: scheduled amount at locked gold rate.
+  // - Past due_date + 10-day grace period (defaulter for that month): maximum rate applies
+  //   (max(lockedRate, todayRate)), adding that month's gold-weight share of any rate increase.
+  function computeInstallmentPayable(plan, ins, todayRate, now = new Date()) {
+    const baseAmount = Number(ins?.amount || 0);
+    const lockedRate = Number(plan?.financials?.locked_gold_rate || 0) || null;
+    if (Number(ins?.installment_number) < 1 || !ins?.due_date) {
+      return { isDefaulter: false, baseAmount, defaultRateSurcharge: 0, payableAmount: baseAmount, appliedGoldRate: lockedRate };
+    }
+    const graceEnd = new Date(ins.due_date);
+    graceEnd.setDate(graceEnd.getDate() + DGRP_GRACE_DAYS);
+    graceEnd.setHours(23, 59, 59, 999);
+    const isDefaulter = !Number.isNaN(graceEnd.getTime()) && now.getTime() > graceEnd.getTime();
+    if (!isDefaulter) {
+      return { isDefaulter: false, baseAmount, defaultRateSurcharge: 0, payableAmount: baseAmount, appliedGoldRate: lockedRate };
+    }
+    const maxRate = lockedRate && todayRate ? Math.max(lockedRate, todayRate) : todayRate || lockedRate;
+    const rateIncrease = lockedRate && maxRate && maxRate > lockedRate ? maxRate - lockedRate : 0;
+    const metalWeight = Number(plan?.product?.metal_weight || 0);
+    const tenure = Math.max(1, Number(plan?.financials?.installment_tenure_months || 6));
+    const monthlyGoldWeight = metalWeight > 0 ? (metalWeight * 0.9) / tenure : 0;
+    const defaultRateSurcharge = rateIncrease > 0 && monthlyGoldWeight > 0
+      ? Math.round(monthlyGoldWeight * rateIncrease)
+      : 0;
+    return {
+      isDefaulter: true,
+      baseAmount,
+      defaultRateSurcharge,
+      payableAmount: baseAmount + defaultRateSurcharge,
+      appliedGoldRate: maxRate,
+    };
+  }
+
   fastify.post('/installment/create-order', async (request, reply) => {
     try {
       const db = fastify.mongo?.db;
@@ -1147,24 +1219,30 @@ module.exports = async function (fastify) {
       if (!ins || n < 1) return reply.code(404).send({ error: 'Installment not found' });
       if (ins.status !== 'pending') return reply.code(400).send({ error: 'This installment is already paid' });
 
-      // Reuse an open order for this installment, so a customer never has two to pay.
+      const todayRate = await currentRateForPurity(plan.product?.metal_purity);
+      const quote = computeInstallmentPayable(plan, ins, todayRate);
+
+      // Reuse an open order for this installment only when the payable amount still matches.
       const open = await db.collection('dgrp_payment_orders').findOne({
-        kind: 'installment', plan_id: String(plan._id), installment_number: n,
+        kind: 'installment', plan_id: String(plan._id), installment_number: n, amount: quote.payableAmount,
         consumed_at: { $exists: false }, created_at: { $gt: new Date(Date.now() - ORDER_TTL_MS) },
       });
       if (open) {
         return {
           key: keyId, orderId: open.razorpay_order_id, amount: open.amount_subunits, currency: 'INR',
           plan_id: String(plan._id), installment_number: n, amount_in_rupees: open.amount, label: ins.label,
+          is_defaulter: Boolean(open.is_defaulter), default_rate_surcharge: Number(open.default_rate_surcharge || 0),
+          applied_gold_rate: open.applied_gold_rate || quote.appliedGoldRate,
         };
       }
 
-      const amountInSubunits = toSubunits(ins.amount);
+      const amountInSubunits = toSubunits(quote.payableAmount);
       const receiptId = uniqueReceipt(`dgrp_emi_${plan.plan_code}_${n}`);
       const rz = await createRazorpayOrder(amountInSubunits, receiptId, {
         plan_code: plan.plan_code,
         installment_number: String(n),
         installment_label: ins.label,
+        is_defaulter: String(quote.isDefaulter),
       });
       if (!rz.ok) return reply.code(500).send({ error: 'Failed to create payment order', details: rz.error });
 
@@ -1174,7 +1252,11 @@ module.exports = async function (fastify) {
         kind: 'installment',
         plan_id: String(plan._id),
         installment_number: n,
-        amount: Number(ins.amount),
+        base_amount: quote.baseAmount,
+        default_rate_surcharge: quote.defaultRateSurcharge,
+        is_defaulter: quote.isDefaulter,
+        applied_gold_rate: quote.appliedGoldRate,
+        amount: quote.payableAmount,
         amount_subunits: amountInSubunits,
         customer_id: request.customer.id,
         receipt: receiptId,
@@ -1188,7 +1270,10 @@ module.exports = async function (fastify) {
         currency: 'INR',
         plan_id: String(plan._id),
         installment_number: n,
-        amount_in_rupees: ins.amount,
+        amount_in_rupees: quote.payableAmount,
+        is_defaulter: quote.isDefaulter,
+        default_rate_surcharge: quote.defaultRateSurcharge,
+        applied_gold_rate: quote.appliedGoldRate,
         label: ins.label
       };
     } catch (error) {
@@ -1246,6 +1331,10 @@ module.exports = async function (fastify) {
             $set: {
               'installments.$.status': 'paid',
               'installments.$.paid_at': now,
+              'installments.$.paid_amount': Number(order.amount),
+              'installments.$.is_defaulter': Boolean(order.is_defaulter),
+              'installments.$.default_rate_surcharge': Number(order.default_rate_surcharge || 0),
+              'installments.$.applied_gold_rate': order.applied_gold_rate || null,
               'installments.$.razorpay_order_id': razorpay_order_id,
               'installments.$.razorpay_payment_id': razorpay_payment_id,
               updated_at: now,
@@ -1262,12 +1351,15 @@ module.exports = async function (fastify) {
         return reply.code(409).send({ error: 'Your payment was received but could not be applied to this plan automatically. Our team will contact you.' });
       }
 
-      // Pending balance and completion from the saved plan.
+      // Pending balance and completion from the saved plan (sum of remaining unpaid base installments
+      // so any defaulter rate surcharge paid for one month does not reduce future installments).
       const fresh = await db.collection('dgrp_plans').findOne({ _id: plan._id });
       const monthly = (fresh.installments || []).filter(i => Number(i.installment_number) > 0);
       const allPaid = monthly.length > 0 && monthly.every(i => i.status === 'paid');
       const totalPaid = Number(fresh.financials?.total_paid || 0);
-      const pending = Math.max(0, Number(fresh.financials?.original_product_price || 0) - totalPaid);
+      const pending = monthly
+        .filter(i => i.status === 'pending')
+        .reduce((sum, i) => sum + Number(i.amount || 0), 0);
       const newStatus = allPaid ? 'completed' : 'active';
       const statusUpd = await db.collection('dgrp_plans').updateOne(
         { _id: plan._id, 'financials.status': 'active' },
@@ -1308,7 +1400,8 @@ module.exports = async function (fastify) {
     const metalWeight = Number(plan.product?.metal_weight || 0);
     const originalPrice = Number(plan.financials?.original_product_price || 0);
     const totalPaid = Number(plan.financials?.total_paid || 0);
-    const rateDropped = Boolean(todayRate && lockedRate && todayRate < lockedRate);
+    const planDefaulted = isPlanDefaulted(plan);
+    const rateDropped = Boolean(!planDefaulted && todayRate && lockedRate && todayRate < lockedRate);
     const weightMissing = !(metalWeight > 0);
     const goldSavings = rateDropped && !weightMissing ? Math.round(metalWeight * (lockedRate - todayRate)) : 0;
     const adjustedPrice = Math.max(0, originalPrice - goldSavings);
