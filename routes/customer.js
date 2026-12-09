@@ -5,6 +5,8 @@
 
 const { shopifyAdminFetch, shopifyStorefrontFetch, shopifyAdminRestFetch } = require('../lib/shopify');
 const returnsLib = require('../lib/returns');
+const { sendDgrpEvent } = require('../lib/dgrpEvents');
+const { computeCancellationBreakdown } = require('../lib/dgrpPricing');
 const { normalizeConvExpLog, saveOptiPhoenix } = require('../lib/optiphoenix');
 const { findInvoiceForOrder, findInvoicesForOrders, renderInvoicePdf, getOrderSpecs } = require('../lib/ornaverseInvoice');
 
@@ -944,22 +946,44 @@ async function routes(fastify, options) {
 
               dgrpPlan = await db.collection('dgrp_plans').findOne({ $or: dgrpConditions });
               if (dgrpPlan && isCancelled && dgrpPlan.financials?.status !== 'cancelled') {
+                const cancelledAt = orderRaw.cancelled_at || new Date();
+                const cancelReason = orderRaw.cancel_reason || 'Order Cancelled';
+                const cancelCalc = computeCancellationBreakdown(dgrpPlan, cancelledAt);
+                const cancellation = {
+                  is_cancelled: true,
+                  cancelled_at: cancelledAt,
+                  cancel_reason: cancelReason,
+                  ...cancelCalc,
+                };
                 db.collection('dgrp_plans').updateOne(
-                  { _id: dgrpPlan._id },
+                  { _id: dgrpPlan._id, 'financials.status': { $ne: 'cancelled' } },
                   {
                     $set: {
                       'financials.status': 'cancelled',
-                      cancellation: {
-                        is_cancelled: true,
-                        cancelled_at: orderRaw.cancelled_at || new Date(),
-                        cancel_reason: orderRaw.cancel_reason || 'Order Cancelled'
-                      },
+                      cancellation,
+                      'installments.$[pend].status': 'cancelled',
                       updated_at: new Date()
                     }
+                  },
+                  { arrayFilters: [{ 'pend.status': 'pending' }] }
+                ).then((upd) => {
+                  if (upd?.modifiedCount === 1) {
+                    sendDgrpEvent('plan_cancelled', {
+                      ...dgrpPlan,
+                      financials: { ...(dgrpPlan.financials || {}), status: 'cancelled' },
+                      cancellation,
+                    }, {
+                      cancel_reason: cancelReason,
+                      cancelled_at: cancelledAt,
+                      within_48h: cancelCalc.within_48h,
+                      cancellation_fee: cancelCalc.cancellation_fee,
+                      refund_amount: cancelCalc.refund_amount,
+                    });
                   }
-                ).catch(e => console.warn('Failed to sync dgrpPlan cancellation:', e.message));
+                }).catch(e => console.warn('Failed to sync dgrpPlan cancellation:', e.message));
                 dgrpPlan.financials = dgrpPlan.financials || {};
                 dgrpPlan.financials.status = 'cancelled';
+                dgrpPlan.cancellation = cancellation;
               }
             }
           } catch (dgrpErr) {
@@ -1614,6 +1638,35 @@ async function routes(fastify, options) {
         createdAt: r.createdAt,
       }));
 
+      // DGRP Rule #7: Delivered Lock & Key orders are eligible for exchange only; money-back refunds do not apply.
+      let isDgrp = returnsLib.isDgrpOrderContext(order);
+      if (!isDgrp && db) {
+        const numericId = returnsLib.toNumericId(order.id);
+        const linkedPlan = await db.collection('dgrp_plans').findOne(
+          {
+            $or: [
+              { shopify_order_id: order.id },
+              ...(numericId ? [{ shopify_order_id: String(numericId) }] : []),
+              ...(order.name ? [{ shopify_order_name: order.name }] : []),
+            ],
+          },
+          { projection: { _id: 1 } }
+        );
+        isDgrp = Boolean(linkedPlan);
+      }
+      if (isDgrp) {
+        return {
+          eligible: false,
+          isDgrp: true,
+          reason: 'DGRP_EXCHANGE_ONLY',
+          deadline: null,
+          deliveredAt: null,
+          orderName: order.name,
+          items: [],
+          existingReturns,
+        };
+      }
+
       const win = returnsLib.returnWindow(order);
       if (!win.ok) {
         return {
@@ -1664,10 +1717,31 @@ async function routes(fastify, options) {
 
       const orderGid = returnsLib.toOrderGid(orderId);
 
-      // 1) Ownership + delivery/window check
+      // 1) Ownership + DGRP exchange-only + delivery/window check
       const order = await returnsLib.getOrderReturnContext(orderGid);
       if (!order || order.customer?.id !== customer.id) {
         return reply.code(404).send({ error: 'Order not found' });
+      }
+      let isDgrp = returnsLib.isDgrpOrderContext(order);
+      if (!isDgrp && db) {
+        const numericId = returnsLib.toNumericId(order.id);
+        const linkedPlan = await db.collection('dgrp_plans').findOne(
+          {
+            $or: [
+              { shopify_order_id: order.id },
+              ...(numericId ? [{ shopify_order_id: String(numericId) }] : []),
+              ...(order.name ? [{ shopify_order_name: order.name }] : []),
+            ],
+          },
+          { projection: { _id: 1 } }
+        );
+        isDgrp = Boolean(linkedPlan);
+      }
+      if (isDgrp) {
+        return reply.code(422).send({
+          error: 'DGRP_EXCHANGE_ONLY',
+          message: 'Double Gold Rate Protection (Lock & Key) orders are eligible for exchange only; money-back refunds do not apply.',
+        });
       }
       const win = returnsLib.returnWindow(order);
       if (!win.ok) {

@@ -7,6 +7,8 @@ const { noteProductChanged, noteInventoryItemChanged } = require('../lib/discoun
 const { shopifyAdminFetch } = require('../lib/shopify');
 const crypto = require('crypto');
 const returnsLib = require('../lib/returns');
+const { sendDgrpEvent } = require('../lib/dgrpEvents');
+const { computeCancellationBreakdown } = require('../lib/dgrpPricing');
 
 async function routes(fastify, options) {
 
@@ -556,26 +558,49 @@ async function routes(fastify, options) {
           ]
         };
 
-        const result = await db.collection('dgrp_plans').updateMany(query, {
-          $set: {
-            'financials.status': 'cancelled',
-            'cancellation': {
-              is_cancelled: true,
-              cancelled_at: cancelledAt,
-              cancel_reason: cancelReason
+        const matchingPlans = await db.collection('dgrp_plans').find({
+          ...query,
+          'financials.status': { $ne: 'cancelled' },
+        }).toArray();
+
+        let updatedCount = 0;
+        for (const plan of matchingPlans) {
+          const cancelCalc = computeCancellationBreakdown(plan, cancelledAt);
+          const cancellation = {
+            is_cancelled: true,
+            cancelled_at: cancelledAt,
+            cancel_reason: cancelReason,
+            ...cancelCalc,
+          };
+          const upd = await db.collection('dgrp_plans').updateOne(
+            { _id: plan._id, 'financials.status': { $ne: 'cancelled' } },
+            {
+              $set: {
+                'financials.status': 'cancelled',
+                cancellation,
+                'installments.$[elem].status': 'cancelled',
+                updated_at: new Date(),
+              },
             },
-            updated_at: new Date()
+            { arrayFilters: [{ 'elem.status': 'pending' }] }
+          );
+          if (upd.modifiedCount === 1) {
+            updatedCount += 1;
+            sendDgrpEvent('plan_cancelled', {
+              ...plan,
+              financials: { ...(plan.financials || {}), status: 'cancelled' },
+              cancellation,
+            }, {
+              cancel_reason: cancelReason,
+              cancelled_at: cancelledAt,
+              within_48h: cancelCalc.within_48h,
+              cancellation_fee: cancelCalc.cancellation_fee,
+              refund_amount: cancelCalc.refund_amount,
+            });
           }
-        });
+        }
 
-        // Also mark pending installments as cancelled
-        await db.collection('dgrp_plans').updateMany(
-          { ...query, 'installments.status': 'pending' },
-          { $set: { 'installments.$[elem].status': 'cancelled' } },
-          { arrayFilters: [{ 'elem.status': 'pending' }] }
-        );
-
-        console.log(`[Webhook orders/cancelled] Updated DGRP plans for ${orderName || orderId}: matched ${result.matchedCount}`);
+        console.log(`[Webhook orders/cancelled] Updated DGRP plans for ${orderName || orderId}: updated ${updatedCount}`);
       }
     } catch (err) {
       console.error('[Webhook orders/cancelled] Processing error:', err);

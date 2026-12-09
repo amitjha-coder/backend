@@ -16,7 +16,16 @@ const { sendDgrpEvent } = require('../lib/dgrpEvents');
 const { runDgrpReminders } = require('../lib/dgrpReminders');
 const { requireDashboardRole } = require('../lib/adminAuth');
 const { requireCustomer, ownsPlan, plansFilterFor } = require('../lib/customerAuth');
-const { priceVariantForDgrp, priceMatches, currentRateForPurity } = require('../lib/dgrpPricing');
+const {
+  priceVariantForDgrp,
+  priceMatches,
+  currentRateForPurity,
+  isPlanDefaulted,
+  getDefaultSummary,
+  computeInstallmentPayable,
+  computePrecloseBreakdown,
+  computeCancellationBreakdown,
+} = require('../lib/dgrpPricing');
 
 // Razorpay receipts must be unique per attempt and at most 40 characters.
 const uniqueReceipt = (prefix) => `${prefix}_${Date.now().toString(36)}`.slice(-40);
@@ -362,7 +371,7 @@ module.exports = async function (fastify) {
         },
         customAttributes: [
           { key: "_DGRP Benefit", value: "Free Silver Diamond Pendant" },
-          { key: "Worth", value: "₹15,000" },
+          { key: "Worth", value: "₹10,000" },
         ],
       };
 
@@ -852,7 +861,7 @@ module.exports = async function (fastify) {
         free_gift: {
           eligible: true,
           title: 'Free Silver Diamond Pendant',
-          value: 15000,
+          value: 10000,
           status: 'allocated'
         },
         created_at: now,
@@ -945,12 +954,15 @@ module.exports = async function (fastify) {
         const info = orderMap[oId] || orderMap[numId];
 
         if (info && (info.cancelledAt || info.displayFinancialStatus === 'VOIDED')) {
+          const cancelledAt = info.cancelledAt || new Date().toISOString();
+          const cancelCalc = computeCancellationBreakdown(p, cancelledAt);
           p.financials = p.financials || {};
           p.financials.status = 'cancelled';
           p.cancellation = {
             is_cancelled: true,
-            cancelled_at: info.cancelledAt || new Date().toISOString(),
-            cancel_reason: info.cancelReason || 'Cancelled in Shopify'
+            cancelled_at: cancelledAt,
+            cancel_reason: info.cancelReason || 'Cancelled in Shopify',
+            ...cancelCalc,
           };
           if (Array.isArray(p.installments)) {
             p.installments = p.installments.map(ins => {
@@ -1032,7 +1044,8 @@ module.exports = async function (fastify) {
 
         // If today rate is LOWER: Customer can save if they pre-close (unless defaulted)
         // If today rate is HIGHER: Customer has already protected/saved that much!
-        const planDefaulted = isPlanDefaulted(p);
+        const defaultSummary = getDefaultSummary(p);
+        const planDefaulted = defaultSummary.is_defaulter;
         const protectedBenefitPerGm = rateDiff > 0 ? rateDiff : 0;
         const potentialSavingsIfPreclosed = !planDefaulted && rateDiff < 0 ? Math.round(Math.abs(rateDiff) * metalWeight) : 0;
 
@@ -1046,19 +1059,30 @@ module.exports = async function (fastify) {
                 payable_amount: q.payableAmount,
                 default_rate_surcharge: q.defaultRateSurcharge,
                 applied_gold_rate: q.appliedGoldRate,
+                grace_end_at: q.graceEndIso,
+                due_end_at: q.dueEndIso,
               };
             })
           : p.installments;
 
         // Next pending installment
         const nextPending = decoratedInstallments?.find(ins => ins.status === 'pending') || null;
+        const cancellationPreview = computeCancellationBreakdown(p);
 
         return {
           ...p,
+          is_defaulter: planDefaulted,
+          default_summary: defaultSummary,
           installments: decoratedInstallments,
+          cancellation_preview: cancellationPreview,
           live_metrics: {
             today_gold_rate: todayRate,
             locked_gold_rate: lockedRate,
+            is_defaulter: planDefaulted,
+            overdue_count: defaultSummary.overdue_count,
+            in_grace_count: defaultSummary.in_grace_count,
+            pending_past_grace_count: defaultSummary.pending_past_grace_count,
+            defaulted_installment_count: defaultSummary.defaulted_installment_count,
             protected_benefit_per_gm: protectedBenefitPerGm,
             rate_difference: rateDiff,
             potential_preclose_savings: potentialSavingsIfPreclosed,
@@ -1145,60 +1169,6 @@ module.exports = async function (fastify) {
     ).catch(() => {});
   }
 
-  const DGRP_GRACE_DAYS = (() => {
-    const g = Number.parseInt(process.env.DGRP_GRACE_DAYS ?? '10', 10);
-    return Number.isFinite(g) && g >= 0 ? g : 10;
-  })();
-
-  function isPlanDefaulted(plan, now = new Date()) {
-    const list = Array.isArray(plan?.installments) ? plan.installments : [];
-    return list.some((ins) => {
-      if (Number(ins?.installment_number) < 1) return false;
-      if (ins.is_defaulter) return true;
-      if (ins.status === 'pending' && ins.due_date) {
-        const graceEnd = new Date(ins.due_date);
-        graceEnd.setDate(graceEnd.getDate() + DGRP_GRACE_DAYS);
-        graceEnd.setHours(23, 59, 59, 999);
-        return !Number.isNaN(graceEnd.getTime()) && now.getTime() > graceEnd.getTime();
-      }
-      return false;
-    });
-  }
-
-  // Computes the payable amount for a monthly installment:
-  // - Within due_date + 10-day grace period: scheduled amount at locked gold rate.
-  // - Past due_date + 10-day grace period (defaulter for that month): maximum rate applies
-  //   (max(lockedRate, todayRate)), adding that month's gold-weight share of any rate increase.
-  function computeInstallmentPayable(plan, ins, todayRate, now = new Date()) {
-    const baseAmount = Number(ins?.amount || 0);
-    const lockedRate = Number(plan?.financials?.locked_gold_rate || 0) || null;
-    if (Number(ins?.installment_number) < 1 || !ins?.due_date) {
-      return { isDefaulter: false, baseAmount, defaultRateSurcharge: 0, payableAmount: baseAmount, appliedGoldRate: lockedRate };
-    }
-    const graceEnd = new Date(ins.due_date);
-    graceEnd.setDate(graceEnd.getDate() + DGRP_GRACE_DAYS);
-    graceEnd.setHours(23, 59, 59, 999);
-    const isDefaulter = !Number.isNaN(graceEnd.getTime()) && now.getTime() > graceEnd.getTime();
-    if (!isDefaulter) {
-      return { isDefaulter: false, baseAmount, defaultRateSurcharge: 0, payableAmount: baseAmount, appliedGoldRate: lockedRate };
-    }
-    const maxRate = lockedRate && todayRate ? Math.max(lockedRate, todayRate) : todayRate || lockedRate;
-    const rateIncrease = lockedRate && maxRate && maxRate > lockedRate ? maxRate - lockedRate : 0;
-    const metalWeight = Number(plan?.product?.metal_weight || 0);
-    const tenure = Math.max(1, Number(plan?.financials?.installment_tenure_months || 6));
-    const monthlyGoldWeight = metalWeight > 0 ? (metalWeight * 0.9) / tenure : 0;
-    const defaultRateSurcharge = rateIncrease > 0 && monthlyGoldWeight > 0
-      ? Math.round(monthlyGoldWeight * rateIncrease)
-      : 0;
-    return {
-      isDefaulter: true,
-      baseAmount,
-      defaultRateSurcharge,
-      payableAmount: baseAmount + defaultRateSurcharge,
-      appliedGoldRate: maxRate,
-    };
-  }
-
   fastify.post('/installment/create-order', async (request, reply) => {
     try {
       const db = fastify.mongo?.db;
@@ -1219,8 +1189,21 @@ module.exports = async function (fastify) {
       if (!ins || n < 1) return reply.code(404).send({ error: 'Installment not found' });
       if (ins.status !== 'pending') return reply.code(400).send({ error: 'This installment is already paid' });
 
+      // Enforce sequential installment order so earlier overdue installments cannot be bypassed.
+      const earlierPending = (plan.installments || []).find(
+        (i) => Number(i.installment_number) >= 1 && Number(i.installment_number) < n && i.status === 'pending'
+      );
+      if (earlierPending) {
+        return reply.code(409).send({
+          error: `Please pay ${earlierPending.label || `Installment #${earlierPending.installment_number}`} before paying installment #${n}`,
+        });
+      }
+
       const todayRate = await currentRateForPurity(plan.product?.metal_purity);
       const quote = computeInstallmentPayable(plan, ins, todayRate);
+      if (quote.isDefaulter && !todayRate) {
+        return reply.code(503).send({ error: 'Today\'s gold rate is not available. Please try again later.' });
+      }
 
       // Reuse an open order for this installment only when the payable amount still matches.
       const open = await db.collection('dgrp_payment_orders').findOne({
@@ -1314,6 +1297,12 @@ module.exports = async function (fastify) {
         };
       }
 
+      // Quote expiry guard (same as advance & pre-close): prevents paying a stale rate/grace quote later.
+      if (isExpired(order.created_at)) {
+        await flagPaymentForReview(db, razorpay_order_id, 'Installment paid after the payment quote expired');
+        return reply.code(409).send({ error: 'This payment session expired before confirmation. Your payment is safe: our team will contact you.' });
+      }
+
       // Each payment order can be used once (lease: a verify that died can be retried).
       const claim = await db.collection('dgrp_payment_orders').updateOne(
         claimable(razorpay_order_id),
@@ -1325,20 +1314,22 @@ module.exports = async function (fastify) {
       const now = new Date();
       let upd;
       try {
+        const setFields = {
+          'installments.$.status': 'paid',
+          'installments.$.paid_at': now,
+          'installments.$.paid_amount': Number(order.amount),
+          'installments.$.is_defaulter': Boolean(order.is_defaulter),
+          'installments.$.default_rate_surcharge': Number(order.default_rate_surcharge || 0),
+          'installments.$.applied_gold_rate': order.applied_gold_rate || null,
+          'installments.$.razorpay_order_id': razorpay_order_id,
+          'installments.$.razorpay_payment_id': razorpay_payment_id,
+          updated_at: now,
+        };
+        if (order.is_defaulter) setFields.is_defaulter = true;
         upd = await db.collection('dgrp_plans').updateOne(
           { _id: plan._id, 'financials.status': 'active', installments: { $elemMatch: { installment_number: n, status: 'pending' } } },
           {
-            $set: {
-              'installments.$.status': 'paid',
-              'installments.$.paid_at': now,
-              'installments.$.paid_amount': Number(order.amount),
-              'installments.$.is_defaulter': Boolean(order.is_defaulter),
-              'installments.$.default_rate_surcharge': Number(order.default_rate_surcharge || 0),
-              'installments.$.applied_gold_rate': order.applied_gold_rate || null,
-              'installments.$.razorpay_order_id': razorpay_order_id,
-              'installments.$.razorpay_payment_id': razorpay_payment_id,
-              updated_at: now,
-            },
+            $set: setFields,
             $inc: { 'financials.total_paid': Number(order.amount) },
           }
         );
@@ -1396,17 +1387,7 @@ module.exports = async function (fastify) {
   // the plan's own purity (same basis as the locked rate); a missing rate is never guessed.
   async function precloseQuote(plan) {
     const todayRate = await currentRateForPurity(plan.product?.metal_purity);
-    const lockedRate = Number(plan.financials?.locked_gold_rate) || null;
-    const metalWeight = Number(plan.product?.metal_weight || 0);
-    const originalPrice = Number(plan.financials?.original_product_price || 0);
-    const totalPaid = Number(plan.financials?.total_paid || 0);
-    const planDefaulted = isPlanDefaulted(plan);
-    const rateDropped = Boolean(!planDefaulted && todayRate && lockedRate && todayRate < lockedRate);
-    const weightMissing = !(metalWeight > 0);
-    const goldSavings = rateDropped && !weightMissing ? Math.round(metalWeight * (lockedRate - todayRate)) : 0;
-    const adjustedPrice = Math.max(0, originalPrice - goldSavings);
-    const pending = Math.max(0, adjustedPrice - totalPaid);
-    return { todayRate, lockedRate, metalWeight, originalPrice, totalPaid, rateDropped, weightMissing, goldSavings, adjustedPrice, pending };
+    return computePrecloseBreakdown(plan, todayRate);
   }
 
   // ──────────────────────────────────────────────────────────────────────────
@@ -1423,16 +1404,20 @@ module.exports = async function (fastify) {
       const q = await precloseQuote(plan);
       if (!q.todayRate) return reply.code(503).send({ error: 'Today\'s gold rate is not available. Please try again later.' });
 
-      const needsSupport = q.weightMissing && q.rateDropped;
+      const needsSupport = q.weightMissing && (q.rateDropped || (q.isDefaulter && q.lockedRate && q.todayRate > q.lockedRate));
       return {
         plan_id: String(plan._id),
         plan_code: plan.plan_code,
         locked_gold_rate: q.lockedRate,
         today_gold_rate: q.todayRate,
+        applied_gold_rate: q.appliedGoldRate,
         metal_weight_grams: q.metalWeight,
         weight_missing: q.weightMissing,
+        is_defaulter: q.isDefaulter,
+        default_rate_surcharge: q.defaultRateSurcharge,
+        remaining_base_pending: q.remainingBasePending,
         savings_note: needsSupport
-          ? 'Gold weight is not on record for this plan, so the lower-rate saving could not be calculated. Please contact support before pre-closing.'
+          ? 'Gold weight is not on record for this plan, so the rate adjustment could not be calculated. Please contact support before pre-closing.'
           : null,
         original_price: q.originalPrice,
         gold_savings: q.goldSavings,
@@ -1463,7 +1448,7 @@ module.exports = async function (fastify) {
       }
       const q = await precloseQuote(plan);
       if (!q.todayRate) return reply.code(503).send({ error: 'Today\'s gold rate is not available. Please try again later.' });
-      if (q.weightMissing && q.rateDropped) {
+      if (q.weightMissing && (q.rateDropped || (q.isDefaulter && q.lockedRate && q.todayRate > q.lockedRate))) {
         return reply.code(409).send({ error: 'Gold weight is not on record for this plan. Please contact support to pre-close.' });
       }
       if (q.pending <= 0) return reply.code(400).send({ error: 'Plan is already fully paid' });
@@ -1471,13 +1456,16 @@ module.exports = async function (fastify) {
       // Reuse an open pre-close order with the same quote, so a customer never has two to pay.
       const open = await db.collection('dgrp_payment_orders').findOne({
         kind: 'preclose', plan_id: String(plan._id), amount: q.pending, gold_savings: q.goldSavings,
+        default_rate_surcharge: q.defaultRateSurcharge,
         total_paid_at_quote: q.totalPaid, consumed_at: { $exists: false },
         created_at: { $gt: new Date(Date.now() - ORDER_TTL_MS) },
       });
       if (open) {
         return {
           key: keyId, orderId: open.razorpay_order_id, amount: open.amount_subunits, currency: 'INR',
-          plan_id: String(plan._id), pending_amount: q.pending, gold_savings: q.goldSavings, adjusted_price: q.adjustedPrice,
+          plan_id: String(plan._id), pending_amount: q.pending, gold_savings: q.goldSavings,
+          is_defaulter: q.isDefaulter, default_rate_surcharge: q.defaultRateSurcharge,
+          applied_gold_rate: q.appliedGoldRate, adjusted_price: q.adjustedPrice,
         };
       }
 
@@ -1487,6 +1475,8 @@ module.exports = async function (fastify) {
         plan_code: plan.plan_code,
         action: 'PRE_CLOSURE',
         gold_savings: String(q.goldSavings),
+        is_defaulter: String(q.isDefaulter),
+        default_rate_surcharge: String(q.defaultRateSurcharge),
       });
       if (!rz.ok) return reply.code(500).send({ error: 'Failed to create preclose order', details: rz.error });
 
@@ -1498,6 +1488,9 @@ module.exports = async function (fastify) {
         amount: q.pending,
         amount_subunits: amountInSubunits,
         gold_savings: q.goldSavings,
+        is_defaulter: q.isDefaulter,
+        default_rate_surcharge: q.defaultRateSurcharge,
+        applied_gold_rate: q.appliedGoldRate,
         closing_gold_rate: q.todayRate,
         total_paid_at_quote: q.totalPaid,
         customer_id: request.customer.id,
@@ -1513,6 +1506,9 @@ module.exports = async function (fastify) {
         plan_id: String(plan._id),
         pending_amount: q.pending,
         gold_savings: q.goldSavings,
+        is_defaulter: q.isDefaulter,
+        default_rate_surcharge: q.defaultRateSurcharge,
+        applied_gold_rate: q.appliedGoldRate,
         adjusted_price: q.adjustedPrice
       };
     } catch (error) {
@@ -1561,27 +1557,30 @@ module.exports = async function (fastify) {
       const now = new Date();
       let upd;
       try {
+      const precloseSet = {
+        'installments.$[p].status': 'pre_closed',
+        'installments.$[p].paid_at': now,
+        'financials.total_paid': Number(order.total_paid_at_quote) + Number(order.amount),
+        'financials.amount_pending': 0,
+        'financials.status': 'pre_closed',
+        pre_closure: {
+          is_preclosed: true,
+          preclosed_at: now,
+          closing_gold_rate: order.closing_gold_rate,
+          applied_gold_rate: order.applied_gold_rate || order.closing_gold_rate,
+          is_defaulter: Boolean(order.is_defaulter),
+          default_rate_surcharge: Number(order.default_rate_surcharge || 0),
+          gold_savings_applied: Number(order.gold_savings || 0),
+          preclose_paid_amount: Number(order.amount),
+          razorpay_order_id,
+          razorpay_payment_id
+        },
+        updated_at: now
+      };
+      if (order.is_defaulter) precloseSet.is_defaulter = true;
       upd = await db.collection('dgrp_plans').updateOne(
         { _id: plan._id, 'financials.status': 'active', 'financials.total_paid': Number(order.total_paid_at_quote) },
-        {
-          $set: {
-            'installments.$[p].status': 'pre_closed',
-            'installments.$[p].paid_at': now,
-            'financials.total_paid': Number(order.total_paid_at_quote) + Number(order.amount),
-            'financials.amount_pending': 0,
-            'financials.status': 'pre_closed',
-            pre_closure: {
-              is_preclosed: true,
-              preclosed_at: now,
-              closing_gold_rate: order.closing_gold_rate,
-              gold_savings_applied: Number(order.gold_savings || 0),
-              preclose_paid_amount: Number(order.amount),
-              razorpay_order_id,
-              razorpay_payment_id
-            },
-            updated_at: now
-          }
-        },
+        { $set: precloseSet },
         { arrayFilters: [{ 'p.status': 'pending' }] }
       );
       } catch (dbErr) {
@@ -1598,14 +1597,25 @@ module.exports = async function (fastify) {
       sendDgrpEvent('preclose_success', fresh, {
         payment_amount: Number(order.amount),
         gold_savings: Number(order.gold_savings || 0),
+        default_rate_surcharge: Number(order.default_rate_surcharge || 0),
         closing_gold_rate: order.closing_gold_rate,
         paid_at: now,
       });
       await recordShopifyPayment(db, fresh, Number(order.amount), 'Pre-closure', razorpay_payment_id);
+      // Best-effort Shopify tag/note so finance knows a pre-close gold rate savings or defaulter surcharge was applied.
+      if (fresh?.shopify_order_id && (Number(order.gold_savings || 0) > 0 || Number(order.default_rate_surcharge || 0) > 0)) {
+        const tag = Number(order.gold_savings || 0) > 0 ? 'DGRP Pre-Closed (Rate Drop)' : 'DGRP Pre-Closed (Defaulter)';
+        shopifyAdminFetch(
+          `mutation tagsAdd($id: ID!, $tags: [String!]!) { tagsAdd(id: $id, tags: $tags) { userErrors { message } } }`,
+          { id: fresh.shopify_order_id, tags: ['DGRP Pre-Closed', tag] }
+        ).catch(() => {});
+      }
 
       return {
         success: true,
-        message: 'Plan successfully pre-closed at lowest gold rate!',
+        message: order.is_defaulter
+          ? 'Plan successfully pre-closed!'
+          : 'Plan successfully pre-closed at lowest gold rate!',
         status: 'pre_closed'
       };
     } catch (error) {
@@ -1652,6 +1662,14 @@ module.exports = async function (fastify) {
       const dispatchedPlans = await plansCollection.countDocuments({ 'financials.status': 'dispatched' });
       const deliveredPlans = await plansCollection.countDocuments({ 'financials.status': 'delivered' });
 
+      const nonCancelledForDefault = await plansCollection
+        .find(
+          { 'financials.status': { $ne: 'cancelled' }, 'cancellation.is_cancelled': { $ne: true } },
+          { projection: { is_defaulter: 1, installments: 1 } }
+        )
+        .toArray();
+      const defaulterPlans = nonCancelledForDefault.filter((p) => isPlanDefaulted(p)).length;
+
       const aggregation = await plansCollection.aggregate([
         {
           $match: { 'financials.status': { $ne: 'cancelled' } }
@@ -1682,6 +1700,7 @@ module.exports = async function (fastify) {
         cancelled_plans: cancelledPlans,
         dispatched_plans: dispatchedPlans,
         delivered_plans: deliveredPlans,
+        defaulter_plans: defaulterPlans,
         total_locked_value: stats.totalLockedValue,
         total_advance_collected: stats.totalAdvanceCollected,
         total_collected: stats.totalCollected,
@@ -1708,7 +1727,11 @@ module.exports = async function (fastify) {
 
       const query = {};
 
-      if (status && status !== 'all') {
+      const isDefaulterFilter = String(status || '') === 'defaulter';
+      if (isDefaulterFilter) {
+        query['financials.status'] = { $ne: 'cancelled' };
+        query['cancellation.is_cancelled'] = { $ne: true };
+      } else if (status && status !== 'all') {
         query['financials.status'] = String(status);
       }
 
@@ -1732,17 +1755,40 @@ module.exports = async function (fastify) {
       const pg = Math.max(1, parseInt(page, 10) || 1);
       const skip = (pg - 1) * lim;
 
-      const [rawPlans, total] = await Promise.all([
-        db.collection('dgrp_plans')
+      let syncedPlans;
+      let total;
+      if (isDefaulterFilter) {
+        const allCandidates = await db.collection('dgrp_plans')
           .find(query)
           .sort({ created_at: -1 })
-          .skip(skip)
-          .limit(lim)
-          .toArray(),
-        db.collection('dgrp_plans').countDocuments(query)
-      ]);
+          .toArray();
+        const defaultedAll = allCandidates.filter((p) => isPlanDefaulted(p));
+        total = defaultedAll.length;
+        syncedPlans = await syncShopifyCancellations(defaultedAll.slice(skip, skip + lim), db);
+        syncedPlans = syncedPlans.filter((p) => p.financials?.status !== 'cancelled');
+      } else {
+        const [rawPlans, totalCount] = await Promise.all([
+          db.collection('dgrp_plans')
+            .find(query)
+            .sort({ created_at: -1 })
+            .skip(skip)
+            .limit(lim)
+            .toArray(),
+          db.collection('dgrp_plans').countDocuments(query)
+        ]);
+        total = totalCount;
+        syncedPlans = await syncShopifyCancellations(rawPlans, db);
+      }
 
-      const plans = await syncShopifyCancellations(rawPlans, db);
+      const plans = syncedPlans.map((p) => {
+        const defaultSummary = getDefaultSummary(p);
+        return {
+          ...p,
+          is_defaulter: defaultSummary.is_defaulter,
+          default_summary: defaultSummary,
+          cancellation_preview: computeCancellationBreakdown(p),
+        };
+      });
 
       return {
         plans,
@@ -1790,10 +1836,14 @@ module.exports = async function (fastify) {
       };
       const options = {};
       if (status === 'cancelled') {
+        const existingForCancel = await db.collection('dgrp_plans').findOne({ _id: planId });
+        if (!existingForCancel) return reply.code(404).send({ error: 'Plan not found' });
+        const cancelCalc = computeCancellationBreakdown(existingForCancel, now);
         updateFields.cancellation = {
           is_cancelled: true,
           cancelled_at: now,
-          cancel_reason: cancel_reason || note || 'Cancelled by admin'
+          cancel_reason: cancel_reason || note || 'Cancelled by admin',
+          ...cancelCalc,
         };
         // Pending installments are cancelled too, so a cancelled plan can never be paid.
         updateFields['installments.$[p].status'] = 'cancelled';
@@ -1818,16 +1868,36 @@ module.exports = async function (fastify) {
         return reply.code(409).send({ error: `Cannot mark this plan ${status}: ${why}` });
       }
 
-      // WebEngage: cancellation (exactly once, since only one request can change the status)
+      // WebEngage + Shopify order cancel sync (best-effort) on cancellation
       if (status === 'cancelled') {
         const cancelledPlan = await db.collection('dgrp_plans').findOne({ _id: planId });
         sendDgrpEvent('plan_cancelled', cancelledPlan, {
           cancel_reason: updateFields.cancellation.cancel_reason,
           cancelled_at: now,
+          within_48h: updateFields.cancellation.within_48h,
+          cancellation_fee: updateFields.cancellation.cancellation_fee,
+          refund_amount: updateFields.cancellation.refund_amount,
         });
+        if (cancelledPlan?.shopify_order_id) {
+          shopifyAdminFetch(
+            `mutation orderCancel($orderId: ID!, $reason: OrderCancelReason!, $refund: Boolean!, $restock: Boolean!, $staffNote: String) {
+              orderCancel(orderId: $orderId, reason: $reason, refund: $refund, restock: $restock, staffNote: $staffNote) {
+                job { id }
+                orderCancelUserErrors { field message }
+              }
+            }`,
+            {
+              orderId: cancelledPlan.shopify_order_id,
+              reason: 'CUSTOMER',
+              refund: false, // refunds follow DGRP 48h / 10% fee policy and are processed separately
+              restock: true,
+              staffNote: `DGRP cancelled (${updateFields.cancellation.within_48h ? 'within 48h - free' : `after 48h - fee ₹${updateFields.cancellation.cancellation_fee}`}; refund ₹${updateFields.cancellation.refund_amount})`,
+            }
+          ).catch((e) => request.log.warn(`[DGRP] Shopify orderCancel failed (non-fatal): ${e.message}`));
+        }
       }
 
-      return { success: true, message: 'Status updated' };
+      return { success: true, message: 'Status updated', cancellation: updateFields.cancellation || null };
     } catch (error) {
       request.log.error(error);
       return reply.code(500).send({ error: error.message });
