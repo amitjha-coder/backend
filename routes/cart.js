@@ -998,6 +998,7 @@ async function routes(fastify, options) {
         gst: incomingItem.gst || existing?.gst || 0,
         finalPrice: incomingItem.finalPrice || existing?.finalPrice || 0,
         diamondTotalPcs: incomingItem.diamondTotalPcs || existing?.diamondTotalPcs || 0,
+        diamondCarat: incomingItem.diamondCarat || existing?.diamondCarat || 0,
         engraving: incomingItem.engraving || existing?.engraving || "",
         engravingText: incomingItem.engravingText || existing?.engravingText || "",
         engravingFont: incomingItem.engravingFont || existing?.engravingFont || "",
