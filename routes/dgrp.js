@@ -184,12 +184,15 @@ module.exports = async function (fastify) {
   const keyId = process.env.RAZORPAY_KEY_ID || '';
   const keySecret = process.env.RAZORPAY_KEY_SECRET || '';
 
-  // Helper: Verify Razorpay Standard Order Signature
+  // Helper: Verify Razorpay Standard Order Signature (fail-closed + constant-time)
   function verifyRazorpaySignature(orderId, paymentId, signature) {
-    if (!orderId || !paymentId || !signature) return false;
+    if (!keySecret || !orderId || !paymentId || !signature) return false;
     const bodyStr = `${orderId}|${paymentId}`;
     const expected = crypto.createHmac('sha256', keySecret).update(bodyStr).digest('hex');
-    return expected === signature;
+    const a = Buffer.from(expected, 'utf8');
+    const b = Buffer.from(String(signature), 'utf8');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
   }
 
   // Helper: current 24k gold rate for display (/config). Null when unavailable: never a made-up
@@ -268,8 +271,23 @@ module.exports = async function (fastify) {
         product_price,
         locked_gold_rate,
         customer,
-        shipping_address
+        shipping_address,
+        billing_address,
+        agreed_to_terms
       } = body;
+
+      if (agreed_to_terms === false) {
+        return reply.code(400).send({ error: 'Please accept the terms & conditions to continue' });
+      }
+
+      // Enforce global DGRP enabled switch (matching GET /api/dgrp/config)
+      const settingsDb = fastify.mongo?.db;
+      if (settingsDb) {
+        const dgrpSettings = await settingsDb.collection('dgrp_settings').findOne({ _id: 'global-dgrp-settings' });
+        if (dgrpSettings && dgrpSettings.enabled === false) {
+          return reply.code(503).send({ error: 'Lock & Key is currently unavailable. Please try again later.' });
+        }
+      }
 
       // Money comes from the server, never the browser: price, gold weight, locked rate and
       // gold/diamond (which sets the tenure) are computed here (lib/dgrpPricing.js).
@@ -304,6 +322,11 @@ module.exports = async function (fastify) {
         metal_purity: priced.purity,
         karat: priced.purity,
         goldPricePerGram: priced.ratePerGram,
+        goldPrice: priced.goldPrice,
+        makingCharges: priced.makingCharges,
+        diamondCharges: priced.diamondCharges,
+        gst: priced.gst,
+        diamondTotalPcs: priced.diamondPcs,
         diamond_carat: priced.diamondCarat,
         diamondTotalCarat: priced.diamondCarat,
         is_diamond: isDiamond,
@@ -330,12 +353,12 @@ module.exports = async function (fastify) {
         { key: "_Shipping Date", value: String(product?.shippingDate || "") },
         { key: "_Gold Price Per Gram", value: String(effectiveGoldRate) },
         { key: "_Gold Weight", value: String(verifiedProduct.goldWeight) },
-        { key: "_Gold Price", value: String(product?.goldPrice || "") },
-        { key: "_Making Charges", value: String(product?.makingCharges || "") },
-        { key: "_Diamond Charges", value: String(product?.diamondCharges ?? "0") },
-        { key: "_GST", value: String(product?.gst || "") },
+        { key: "_Gold Price", value: String(verifiedProduct.goldPrice || "") },
+        { key: "_Making Charges", value: String(verifiedProduct.makingCharges ?? "") },
+        { key: "_Diamond Charges", value: String(verifiedProduct.diamondCharges ?? "0") },
+        { key: "_GST", value: String(verifiedProduct.gst || "") },
         { key: "_Final Price", value: String(price) },
-        { key: "_Diamond Total Pcs", value: String(product?.diamondTotalPcs ?? "0") },
+        { key: "_Diamond Total Pcs", value: String(verifiedProduct.diamondTotalPcs ?? "0") },
         { key: "_Diamond Total Carat", value: String(verifiedProduct.diamondTotalCarat || "0") },
         { key: "Color", value: String(product?.color || product?.metal_color || "") },
         { key: "Karat", value: String(verifiedProduct.karat || "") },
@@ -377,6 +400,7 @@ module.exports = async function (fastify) {
       };
 
       const mailingAddress = buildDgrpMailingAddress(shipping_address);
+      const billingMailingAddress = billing_address ? buildDgrpMailingAddress(billing_address) : mailingAddress;
 
       const dgrpTags = ["Razorpay", "DGRP", "Lock & Key", "10% Advance"];
       if (shipping_address?.delivery_method === "pickup") {
@@ -400,7 +424,7 @@ module.exports = async function (fastify) {
         useCustomerDefaultAddress: false,
         taxExempt: true,
         shippingAddress: mailingAddress,
-        billingAddress: mailingAddress,
+        billingAddress: billingMailingAddress,
         customAttributes: dgrpCustomAttributes,
         tags: dgrpTags,
         note: `Order created via Lock & Key (DGRP).\n10% Advance: ₹${Number(advanceAmount).toLocaleString("en-IN")}.\nRemaining Balance: ₹${Number(remainingBalance).toLocaleString("en-IN")} across ${tenure} monthly installments (${installmentSummary}).\nLocked ${verifiedProduct.karat || "gold"} Rate: ₹${Number(effectiveGoldRate).toLocaleString("en-IN")}/gm (gold weight ${verifiedProduct.goldWeight} g).`
@@ -506,6 +530,9 @@ module.exports = async function (fastify) {
                 customer_id: signedIn.id,
                 customer: bookingCustomer,
                 shipping_address,
+                billing_address: billing_address || null,
+                terms_accepted: agreed_to_terms !== false,
+                terms_accepted_at: agreed_to_terms ? new Date() : null,
                 product: verifiedProduct,
                 created_at: new Date()
               }
@@ -687,7 +714,7 @@ module.exports = async function (fastify) {
 
             // Record manual payment for the 10% advance so financial status is "Partially paid"
             try {
-              await shopifyAdminFetch(`
+              const manualPayRes = await shopifyAdminFetch(`
                 mutation orderCreateManualPayment($id: ID!, $amount: MoneyInput, $paymentMethodName: String, $processedAt: DateTime) {
                   orderCreateManualPayment(
                     id: $id,
@@ -714,6 +741,10 @@ module.exports = async function (fastify) {
                 paymentMethodName: `Razorpay DGRP 10% Advance (${razorpay_payment_id})`,
                 processedAt: new Date().toISOString(),
               }, { apiVersion: "2026-01" });
+              const manualPayErrors = manualPayRes?.orderCreateManualPayment?.userErrors || [];
+              if (manualPayErrors.length) {
+                throw new Error(manualPayErrors.map((e) => e.message).join('; '));
+              }
             } catch (manualPayErr) {
               request.log.warn('GraphQL orderCreateManualPayment failed, trying REST:', manualPayErr.message);
               const numericOrderId = getNumericShopifyId(completedOrder.id);
@@ -865,6 +896,8 @@ module.exports = async function (fastify) {
           value: 10000,
           status: 'allocated'
         },
+        terms_accepted: pendingOrder.terms_accepted !== false,
+        terms_accepted_at: pendingOrder.terms_accepted_at || now,
         created_at: now,
         updated_at: now
       };
@@ -1406,6 +1439,7 @@ module.exports = async function (fastify) {
       if (!q.todayRate) return reply.code(503).send({ error: 'Today\'s gold rate is not available. Please try again later.' });
 
       const needsSupport = q.weightMissing && (q.rateDropped || (q.isDefaulter && q.lockedRate && q.todayRate > q.lockedRate));
+      const zeroBalanceAfterDrop = !needsSupport && q.rateDropped && q.remainingBasePending > 0 && q.pending <= 0;
       return {
         plan_id: String(plan._id),
         plan_code: plan.plan_code,
@@ -1419,7 +1453,9 @@ module.exports = async function (fastify) {
         remaining_base_pending: q.remainingBasePending,
         savings_note: needsSupport
           ? 'Gold weight is not on record for this plan, so the rate adjustment could not be calculated. Please contact support before pre-closing.'
-          : null,
+          : zeroBalanceAfterDrop
+            ? 'Your gold-rate savings cover the remaining balance. Please contact our support team to close this plan at ₹0 and arrange dispatch.'
+            : null,
         original_price: q.originalPrice,
         gold_savings: q.goldSavings,
         adjusted_price: q.adjustedPrice,
