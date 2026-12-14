@@ -17,6 +17,7 @@ const { startSmartSortScheduler } = require('./lib/smartSortScheduler');
 const { startDiamondShapeScheduler } = require('./lib/diamondShapeScheduler');
 const { startGemstoneScheduler } = require('./lib/gemstoneScheduler');
 const { startOccasionCouponScheduler } = require('./lib/occasionCouponScheduler');
+const { startDgrpReminderScheduler } = require('./lib/dgrpReminderScheduler');
 const { getSkuIndex, attachSkuIndexStore, ensureSkuIndexIndexes, skuIndexStatus } = require('./lib/skuIndex');
 const { governorStats } = require('./lib/shopify');
 
@@ -122,6 +123,7 @@ fastify.register(require('./routes/scratchCard'), { prefix: '/api/settings/signu
 fastify.register(require('./routes/stores'), { prefix: '/api/stores' });
 fastify.register(require('./routes/shopify'), { prefix: '/api/shopify' });
 fastify.register(require('./routes/admin'), { prefix: '/api/admin' });
+fastify.register(require('./routes/adminAuth'), { prefix: '/api/admin-auth' });
 fastify.register(require('./routes/collection'), { prefix: '/api/collection' });
 fastify.register(require('./routes/products'), { prefix: '/api/products' });
 fastify.register(require('./routes/auth'), { prefix: '/api/auth' });
@@ -140,6 +142,7 @@ fastify.register(require('./routes/gemstone'), { prefix: '/api/gemstone' });
 fastify.register(require('./routes/productEvents'), { prefix: '/api/products' });
 fastify.register(require('./routes/tracking'), { prefix: '/api/track' });
 fastify.register(require('./routes/clickpost'), { prefix: '/api/clickpost' });
+fastify.register(require('./routes/dgrp'), { prefix: '/api/dgrp' });
 fastify.register(require('./routes/exhibition'), { prefix: '/api/exhibition' });
 
 // Global /api routes
@@ -269,6 +272,8 @@ const start = async () => {
     await startDiamondShapeScheduler(fastify);
     await startGemstoneScheduler(fastify);
     await startOccasionCouponScheduler(fastify);
+    // Lock & Key reminders to WebEngage, daily 09:00 IST (off unless DGRP_REMINDERS_ENABLED=true)
+    await startDgrpReminderScheduler(fastify);
 
   } catch (err) {
     console.error('❌ STARTUP ERROR');

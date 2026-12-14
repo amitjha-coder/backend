@@ -32,6 +32,7 @@ debug-stats.json
 # local env files
 .env*.local
 .env
+package-lock.json
 
 # vercel
 .vercel
@@ -49,3 +50,7 @@ secrets/*
 !secrets/*.example.json
 *.bak-*
 .env.bak*
+
+# Python bytecode (e.g. from testing cloud-functions locally)
+__pycache__/
+*.pyc

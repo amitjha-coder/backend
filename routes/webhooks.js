@@ -7,6 +7,9 @@ const { noteProductChanged, noteInventoryItemChanged } = require('../lib/discoun
 const { shopifyAdminFetch } = require('../lib/shopify');
 const crypto = require('crypto');
 const returnsLib = require('../lib/returns');
+const { sendDgrpEvent } = require('../lib/dgrpEvents');
+const { computeCancellationBreakdown } = require('../lib/dgrpPricing');
+const dgrpDb = require('../lib/dgrpDb');
 
 async function routes(fastify, options) {
 
@@ -528,6 +531,62 @@ async function routes(fastify, options) {
       return { success: true, status };
     } catch (err) {
       return reply.code(500).send({ error: err.message });
+    }
+  });
+
+  // POST /api/webhooks/shopify/orders/cancelled
+  fastify.post('/shopify/orders/cancelled', async (request, reply) => {
+    if (!verifyShopifyHmac(request)) {
+      console.warn('[Webhook orders/cancelled] Invalid or missing HMAC signature.');
+      return reply.code(401).send({ error: 'Unauthorized webhook' });
+    }
+
+    reply.code(200).send({ success: true, message: 'Cancellation webhook received' });
+
+    try {
+      const payload = request.body || {};
+      const orderId = payload.admin_graphql_api_id || (payload.id ? `gid://shopify/Order/${payload.id}` : null);
+      const orderName = payload.name;
+      const cancelledAt = payload.cancelled_at || new Date().toISOString();
+      const cancelReason = payload.cancel_reason || 'Cancelled in Shopify';
+
+      if (dgrpDb.getPool() && (orderId || orderName)) {
+        const matchingPlans = await dgrpDb.findPlansByOrderRefs({
+          orderIds: [orderId, payload.id],
+          orderNames: [orderName],
+          excludeCancelled: true,
+        });
+
+        let updatedCount = 0;
+        for (const plan of matchingPlans) {
+          const cancelCalc = computeCancellationBreakdown(plan, cancelledAt);
+          const cancellation = {
+            is_cancelled: true,
+            cancelled_at: cancelledAt,
+            cancel_reason: cancelReason,
+            ...cancelCalc,
+          };
+          const res = await dgrpDb.cancelPlanIfNotCancelled(plan._id, cancellation);
+          if (res?.modified) {
+            updatedCount += 1;
+            sendDgrpEvent('plan_cancelled', {
+              ...plan,
+              financials: { ...(plan.financials || {}), status: 'cancelled' },
+              cancellation,
+            }, {
+              cancel_reason: cancelReason,
+              cancelled_at: cancelledAt,
+              within_48h: cancelCalc.within_48h,
+              cancellation_fee: cancelCalc.cancellation_fee,
+              refund_amount: cancelCalc.refund_amount,
+            });
+          }
+        }
+
+        console.log(`[Webhook orders/cancelled] Updated DGRP plans for ${orderName || orderId}: updated ${updatedCount}`);
+      }
+    } catch (err) {
+      console.error('[Webhook orders/cancelled] Processing error:', err);
     }
   });
 }
