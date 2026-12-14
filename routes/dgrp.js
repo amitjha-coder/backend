@@ -286,7 +286,13 @@ module.exports = async function (fastify) {
       if (!dgrpDb.getPool()) {
         return reply.code(503).send({ error: 'Could not start the payment right now. Please try again.' });
       }
-      const dgrpSettings = await dgrpDb.getDgrpSettings();
+      let dgrpSettings = null;
+      try {
+        dgrpSettings = await dgrpDb.getDgrpSettings();
+      } catch (dbErr) {
+        request.log.error('[DGRP] PostgreSQL error reading dgrp_settings:', dbErr.message);
+        return reply.code(503).send({ error: 'Could not start the payment right now. Please try again.' });
+      }
       if (dgrpSettings && dgrpSettings.enabled === false) {
         return reply.code(503).send({ error: 'Lock & Key is currently unavailable. Please try again later.' });
       }

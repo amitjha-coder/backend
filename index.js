@@ -1,4 +1,6 @@
 const path = require('path');
+const dns = require('dns');
+dns.setDefaultResultOrder('ipv4first');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 
 const { clearAllCache } = require('./lib/cache');
@@ -15,7 +17,7 @@ const { governorStats } = require('./lib/shopify');
 
 const fastify = require('fastify')({
   ignoreTrailingSlash: true,
-  pluginTimeout: 30000,
+  pluginTimeout: 45000,
   logger: true,
   bodyLimit: 10485760, // 10MB
   trustProxy: true
@@ -43,7 +45,8 @@ fastify.register(require('@fastify/mongodb'), {
   // budget and startup died with ReplicaSetNoPrimary (all nodes "Unknown",
   // commonWireVersion 0) even though the cluster was healthy. 30s is the
   // MongoDB driver's own default and costs nothing when the network is fine.
-  serverSelectionTimeoutMS: Number(process.env.MONGO_SERVER_SELECTION_TIMEOUT_MS || 30000)
+  serverSelectionTimeoutMS: Number(process.env.MONGO_SERVER_SELECTION_TIMEOUT_MS || 30000),
+  family: 4
 });
 
 fastify.register(require('@fastify/multipart'), {

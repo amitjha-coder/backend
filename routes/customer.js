@@ -7,7 +7,6 @@ const { shopifyAdminFetch, shopifyStorefrontFetch, shopifyAdminRestFetch } = req
 const returnsLib = require('../lib/returns');
 const { sendDgrpEvent } = require('../lib/dgrpEvents');
 const { computeCancellationBreakdown } = require('../lib/dgrpPricing');
-const dgrpDb = require('../lib/dgrpDb');
 const { normalizeConvExpLog, saveOptiPhoenix } = require('../lib/optiphoenix');
 const { findInvoiceForOrder, findInvoicesForOrders, renderInvoicePdf, getOrderSpecs } = require('../lib/ornaverseInvoice');
 const { getCustomerCredits, renderCreditPdf } = require('../lib/ornaverseCredits');
@@ -932,17 +931,21 @@ async function routes(fastify, options) {
 
           let dgrpPlan = null;
           try {
-            if (dgrpDb.getPool()) {
+            const db = fastify.mongo.db;
+            if (db) {
               const rawNoteAttrs = orderRaw.note_attributes || [];
               const planCodeAttr = rawNoteAttrs.find(na => (na.name || na.key) === 'dgrp_plan_code');
               const planCode = planCodeAttr?.value;
 
-              const matches = await dgrpDb.findPlansByOrderRefs({
-                orderIds: [orderRaw.admin_graphql_api_id, orderRaw.id],
-                orderNames: [orderRaw.name, '#' + orderNumStr],
-                planCode: planCode || null,
-              });
-              dgrpPlan = matches[0] || null;
+              const dgrpConditions = [
+                { shopify_order_id: String(orderRaw.admin_graphql_api_id) },
+                { shopify_order_id: String(orderRaw.id) },
+                { shopify_order_name: String(orderRaw.name) },
+                { shopify_order_name: '#' + orderNumStr }
+              ];
+              if (planCode) dgrpConditions.push({ plan_code: planCode });
+
+              dgrpPlan = await db.collection('dgrp_plans').findOne({ $or: dgrpConditions });
               if (dgrpPlan && isCancelled && dgrpPlan.financials?.status !== 'cancelled') {
                 const cancelledAt = orderRaw.cancelled_at || new Date();
                 const cancelReason = orderRaw.cancel_reason || 'Order Cancelled';
@@ -953,8 +956,19 @@ async function routes(fastify, options) {
                   cancel_reason: cancelReason,
                   ...cancelCalc,
                 };
-                dgrpDb.cancelPlanIfNotCancelled(dgrpPlan._id, cancellation).then((res) => {
-                  if (res?.modified) {
+                db.collection('dgrp_plans').updateOne(
+                  { _id: dgrpPlan._id, 'financials.status': { $ne: 'cancelled' } },
+                  {
+                    $set: {
+                      'financials.status': 'cancelled',
+                      cancellation,
+                      'installments.$[pend].status': 'cancelled',
+                      updated_at: new Date()
+                    }
+                  },
+                  { arrayFilters: [{ 'pend.status': 'pending' }] }
+                ).then((upd) => {
+                  if (upd?.modifiedCount === 1) {
                     sendDgrpEvent('plan_cancelled', {
                       ...dgrpPlan,
                       financials: { ...(dgrpPlan.financials || {}), status: 'cancelled' },
@@ -1627,13 +1641,19 @@ async function routes(fastify, options) {
 
       // DGRP Rule #7: Delivered Lock & Key orders are eligible for exchange only; money-back refunds do not apply.
       let isDgrp = returnsLib.isDgrpOrderContext(order);
-      if (!isDgrp && dgrpDb.getPool()) {
+      if (!isDgrp && db) {
         const numericId = returnsLib.toNumericId(order.id);
-        const linkedPlans = await dgrpDb.findPlansByOrderRefs({
-          orderIds: [order.id, numericId],
-          orderNames: [order.name],
-        });
-        isDgrp = linkedPlans.length > 0;
+        const linkedPlan = await db.collection('dgrp_plans').findOne(
+          {
+            $or: [
+              { shopify_order_id: order.id },
+              ...(numericId ? [{ shopify_order_id: String(numericId) }] : []),
+              ...(order.name ? [{ shopify_order_name: order.name }] : []),
+            ],
+          },
+          { projection: { _id: 1 } }
+        );
+        isDgrp = Boolean(linkedPlan);
       }
       if (isDgrp) {
         return {
@@ -1704,13 +1724,19 @@ async function routes(fastify, options) {
         return reply.code(404).send({ error: 'Order not found' });
       }
       let isDgrp = returnsLib.isDgrpOrderContext(order);
-      if (!isDgrp && dgrpDb.getPool()) {
+      if (!isDgrp && db) {
         const numericId = returnsLib.toNumericId(order.id);
-        const linkedPlans = await dgrpDb.findPlansByOrderRefs({
-          orderIds: [order.id, numericId],
-          orderNames: [order.name],
-        });
-        isDgrp = linkedPlans.length > 0;
+        const linkedPlan = await db.collection('dgrp_plans').findOne(
+          {
+            $or: [
+              { shopify_order_id: order.id },
+              ...(numericId ? [{ shopify_order_id: String(numericId) }] : []),
+              ...(order.name ? [{ shopify_order_name: order.name }] : []),
+            ],
+          },
+          { projection: { _id: 1 } }
+        );
+        isDgrp = Boolean(linkedPlan);
       }
       if (isDgrp) {
         return reply.code(422).send({
