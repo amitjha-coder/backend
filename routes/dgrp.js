@@ -15,7 +15,8 @@ const { shopifyAdminFetch, shopifyAdminRestFetch } = require('../lib/shopify');
 const { sendDgrpEvent } = require('../lib/dgrpEvents');
 const { runDgrpReminders } = require('../lib/dgrpReminders');
 const { requireDashboardRole } = require('../lib/adminAuth');
-const { requireCustomer, ownsPlan, plansFilterFor } = require('../lib/customerAuth');
+const { requireCustomer, ownsPlan } = require('../lib/customerAuth');
+const dgrpDb = require('../lib/dgrpDb');
 const {
   priceVariantForDgrp,
   priceMatches,
@@ -148,32 +149,28 @@ module.exports = async function (fastify) {
     if (customerRoutes.has(routeUrl)) return requireCustomer(request, reply);
   });
 
-  // One plan per advance payment, one use per payment order (safe against double clicks,
-  // retries and replayed requests).
+  // Ensure PostgreSQL DGRP tables & unique indexes exist on startup
+  // (one plan per advance payment, one use per payment order).
   fastify.addHook('onReady', async () => {
-    const db = fastify.mongo?.db;
-    if (!db) return;
+    if (!dgrpDb.getPool()) {
+      fastify.log.warn('[DGRP] PostgreSQL is not configured — DGRP endpoints will return 503 until POSTGRES_* / DATABASE_URL is set');
+      return;
+    }
     try {
-      await db.collection('dgrp_plans').createIndex(
-        { advance_razorpay_order_id: 1 },
-        { unique: true, name: 'dgrp_advance_order_unique', partialFilterExpression: { advance_razorpay_order_id: { $type: 'string' } } }
-      );
-      await db.collection('dgrp_payment_orders').createIndex(
-        { razorpay_order_id: 1 }, { unique: true, name: 'dgrp_payment_order_unique' }
-      );
+      await dgrpDb.ensureDgrpSchema();
+      fastify.log.info('[DGRP] PostgreSQL tables ready (dgrp_plans, dgrp_pending_orders, dgrp_payment_orders, dgrp_settings)');
     } catch (err) {
-      fastify.log.error(`[DGRP] Could not create unique indexes: ${err.message}`);
+      fastify.log.error(`[DGRP] Could not initialize PostgreSQL schema: ${err.message}`);
     }
   });
 
   // Loads a plan the signed-in customer owns (404 for other customers' plans: never reveal them).
-  async function loadOwnedPlan(db, request, reply, planId) {
-    const { ObjectId } = require('mongodb');
-    if (!planId || !ObjectId.isValid(String(planId))) {
+  async function loadOwnedPlan(request, reply, planId) {
+    if (!dgrpDb.isValidPlanId(String(planId || ''))) {
       reply.code(400).send({ error: 'Valid plan_id is required' });
       return null;
     }
-    const plan = await db.collection('dgrp_plans').findOne({ _id: new ObjectId(String(planId)) });
+    const plan = await dgrpDb.findPlanById(String(planId).trim());
     if (!plan || !ownsPlan(request.customer, plan)) {
       reply.code(404).send({ error: 'Plan not found' });
       return null;
@@ -195,10 +192,12 @@ module.exports = async function (fastify) {
     return crypto.timingSafeEqual(a, b);
   }
 
-  // Helper: current 24k gold rate for display (/config). Null when unavailable: never a made-up
-  // rate. Money decisions use currentRateForPurity (lib/dgrpPricing.js) instead.
+  // Helper: current 24k gold rate for display (/config & /user-plans).
+  // Uses Shopify shop metal rates (no Mongo dependency), falling back to Mongo rates if present.
   async function getCurrentGoldRate() {
     try {
+      const fromShop = await currentRateForPurity('24k');
+      if (fromShop) return fromShop;
       const db = fastify.mongo?.db;
       if (!db) return null;
       const rates = await db.collection('rates').findOne({ _id: 'global-rates' });
@@ -215,10 +214,13 @@ module.exports = async function (fastify) {
   // =========================================================================
   fastify.get('/config', async (request, reply) => {
     try {
-      const db = fastify.mongo?.db;
       let settings = null;
-      if (db) {
-        settings = await db.collection('dgrp_settings').findOne({ _id: 'global-dgrp-settings' });
+      if (dgrpDb.getPool()) {
+        try {
+          settings = await dgrpDb.getDgrpSettings();
+        } catch (pgErr) {
+          request.log.warn(`[DGRP /config] Could not read dgrp_settings from PostgreSQL: ${pgErr.message}`);
+        }
       }
 
       const currentRate = await getCurrentGoldRate();
@@ -281,12 +283,12 @@ module.exports = async function (fastify) {
       }
 
       // Enforce global DGRP enabled switch (matching GET /api/dgrp/config)
-      const settingsDb = fastify.mongo?.db;
-      if (settingsDb) {
-        const dgrpSettings = await settingsDb.collection('dgrp_settings').findOne({ _id: 'global-dgrp-settings' });
-        if (dgrpSettings && dgrpSettings.enabled === false) {
-          return reply.code(503).send({ error: 'Lock & Key is currently unavailable. Please try again later.' });
-        }
+      if (!dgrpDb.getPool()) {
+        return reply.code(503).send({ error: 'Could not start the payment right now. Please try again.' });
+      }
+      const dgrpSettings = await dgrpDb.getDgrpSettings();
+      if (dgrpSettings && dgrpSettings.enabled === false) {
+        return reply.code(503).send({ error: 'Lock & Key is currently unavailable. Please try again later.' });
       }
 
       // Money comes from the server, never the browser: price, gold weight, locked rate and
@@ -506,43 +508,34 @@ module.exports = async function (fastify) {
 
       const razorpayOrder = await razorpayRes.json();
 
-      // Save the pending order: verification uses ONLY this server record, so if it cannot be
-      // saved the customer must not be sent to pay.
-      const db = fastify.mongo?.db;
-      if (!db) return reply.code(503).send({ error: 'Could not start the payment right now. Please try again.' });
-      {
-        try {
-          await db.collection('dgrp_pending_orders').updateOne(
-            { razorpay_order_id: razorpayOrder.id },
-            {
-              $set: {
-                receipt_id: receiptId,
-                draft_id: draftOrder?.id || null,
-                draft_name: draftOrder?.name || null,
-                razorpay_order_id: razorpayOrder.id,
-                amount_subunits: amountInSubunits,
-                advance_amount: advanceAmount,
-                product_price: price,
-                tenure_months: tenure,
-                monthly_installment: monthlyEmi,
-                locked_gold_rate: effectiveGoldRate,
-                is_diamond: isDiamond,
-                customer_id: signedIn.id,
-                customer: bookingCustomer,
-                shipping_address,
-                billing_address: billing_address || null,
-                terms_accepted: agreed_to_terms !== false,
-                terms_accepted_at: agreed_to_terms ? new Date() : null,
-                product: verifiedProduct,
-                created_at: new Date()
-              }
-            },
-            { upsert: true }
-          );
-        } catch (dbErr) {
-          request.log.error('Could not store dgrp_pending_orders record:', dbErr.message);
-          return reply.code(503).send({ error: 'Could not start the payment right now. Please try again.' });
-        }
+      // Save the pending order in PostgreSQL: verification uses ONLY this server record, so if it
+      // cannot be saved the customer must not be sent to pay.
+      if (!dgrpDb.getPool()) return reply.code(503).send({ error: 'Could not start the payment right now. Please try again.' });
+      try {
+        await dgrpDb.upsertPendingOrder({
+          receipt_id: receiptId,
+          draft_id: draftOrder?.id || null,
+          draft_name: draftOrder?.name || null,
+          razorpay_order_id: razorpayOrder.id,
+          amount_subunits: amountInSubunits,
+          advance_amount: advanceAmount,
+          product_price: price,
+          tenure_months: tenure,
+          monthly_installment: monthlyEmi,
+          locked_gold_rate: effectiveGoldRate,
+          is_diamond: isDiamond,
+          customer_id: signedIn.id,
+          customer: bookingCustomer,
+          shipping_address,
+          billing_address: billing_address || null,
+          terms_accepted: agreed_to_terms !== false,
+          terms_accepted_at: agreed_to_terms ? new Date() : null,
+          product: verifiedProduct,
+          created_at: new Date(),
+        });
+      } catch (dbErr) {
+        request.log.error('Could not store dgrp_pending_orders record in PostgreSQL:', dbErr.message);
+        return reply.code(503).send({ error: 'Could not start the payment right now. Please try again.' });
       }
 
       return {
@@ -587,14 +580,13 @@ module.exports = async function (fastify) {
         return reply.code(400).send({ error: 'Invalid payment signature' });
       }
 
-      const db = fastify.mongo?.db;
-      if (!db) {
+      if (!dgrpDb.getPool()) {
         return reply.code(500).send({ error: 'Database connection unavailable' });
       }
 
       // The plan is built ONLY from the pending order saved when payment started (server-priced);
       // anything the browser sends (e.g. plan_data) is ignored.
-      const pendingOrder = await db.collection('dgrp_pending_orders').findOne({ razorpay_order_id });
+      const pendingOrder = await dgrpDb.findPendingOrder(razorpay_order_id);
       if (!pendingOrder) {
         return reply.code(400).send({ error: 'Payment session not found. Please contact support with your payment ID.' });
       }
@@ -603,7 +595,7 @@ module.exports = async function (fastify) {
       }
 
       // Safe to repeat: the same payment always returns the same plan.
-      const existingPlan = await db.collection('dgrp_plans').findOne({ advance_razorpay_order_id: razorpay_order_id });
+      const existingPlan = await dgrpDb.findPlanByAdvanceOrderId(razorpay_order_id);
       if (existingPlan) {
         return {
           success: true,
@@ -617,27 +609,22 @@ module.exports = async function (fastify) {
       // An expired checkout is not honoured (no holding a locked rate open); the captured payment
       // is flagged so the team can refund it or contact the customer.
       if (isExpired(pendingOrder.created_at)) {
-        await db.collection('dgrp_pending_orders').updateOne(
-          { razorpay_order_id },
-          { $set: { needs_review: true, review_reason: 'Paid after the checkout expired', razorpay_payment_id, flagged_at: new Date() } }
-        );
+        await dgrpDb.flagPendingOrderForReview(razorpay_order_id, 'Paid after the checkout expired', razorpay_payment_id);
         return reply.code(409).send({ error: 'This checkout expired before the payment was confirmed. Your payment is safe: our team will refund it or contact you.' });
       }
 
       // Claim the pending order so two requests at once cannot both run the Shopify steps. The
       // claim is a short lease: if a verify dies mid-way, a retry can take over after CLAIM_LEASE_MS.
-      const claim = await db.collection('dgrp_pending_orders').updateOne(
-        { razorpay_order_id, $or: [{ consumed_at: { $exists: false } }, { consumed_at: { $lt: new Date(Date.now() - CLAIM_LEASE_MS) } }] },
-        { $set: { consumed_at: new Date(), razorpay_payment_id } }
+      const claimed = await dgrpDb.claimPendingOrder(
+        razorpay_order_id,
+        razorpay_payment_id,
+        new Date(Date.now() - CLAIM_LEASE_MS)
       );
-      if (claim.modifiedCount !== 1) {
+      if (!claimed) {
         return reply.code(409).send({ error: 'This payment is already being processed. Please refresh in a moment.' });
       }
       // If anything below fails, release the claim so the customer's retry can finish the booking.
-      const releaseClaim = (err) => db.collection('dgrp_pending_orders').updateOne(
-        { razorpay_order_id },
-        { $unset: { consumed_at: '' }, $set: { last_error: String(err?.message || err), last_error_at: new Date() } }
-      ).catch(() => {});
+      const releaseClaim = (err) => dgrpDb.releasePendingOrderClaim(razorpay_order_id, err);
       try {
 
       const tenure = Number(pendingOrder.tenure_months) || (pendingOrder.is_diamond ? 6 : 3);
@@ -902,30 +889,31 @@ module.exports = async function (fastify) {
         updated_at: now
       };
 
-      let result;
-      try {
-        result = await db.collection('dgrp_plans').insertOne(dgrpDoc);
-      } catch (insertErr) {
-        // Unique index on advance_razorpay_order_id: a parallel request already saved this plan.
-        if (insertErr?.code === 11000) {
-          const saved = await db.collection('dgrp_plans').findOne({ advance_razorpay_order_id: razorpay_order_id });
-          if (saved) {
-            return { success: true, plan_id: saved._id, plan_code: saved.plan_code, shopify_order_id: saved.shopify_order_id || null, shopify_order_name: saved.shopify_order_name || null, message: 'Lock & Key plan successfully enrolled!' };
-          }
-        }
-        throw insertErr;
+      const { inserted, plan: savedPlan } = await dgrpDb.insertPlan({
+        ...dgrpDoc,
+        billing_address: pendingOrder.billing_address || null,
+      });
+      if (!inserted) {
+        return {
+          success: true,
+          plan_id: savedPlan._id,
+          plan_code: savedPlan.plan_code,
+          shopify_order_id: savedPlan.shopify_order_id || null,
+          shopify_order_name: savedPlan.shopify_order_name || null,
+          message: 'Lock & Key plan successfully enrolled!',
+        };
       }
 
       // WebEngage: booking confirmation (rate locked, advance received, schedule)
-      sendDgrpEvent('booking_confirmed', { ...dgrpDoc, _id: result.insertedId }, {
+      sendDgrpEvent('booking_confirmed', savedPlan, {
         payment_amount: advanceAmount,
         paid_at: now,
       });
 
       return {
         success: true,
-        plan_id: result.insertedId,
-        plan_code: planCode,
+        plan_id: savedPlan._id,
+        plan_code: savedPlan.plan_code,
         shopify_order_id: shopifyOrder?.id || null,
         shopify_order_name: shopifyOrder?.name || null,
         message: 'Lock & Key plan successfully enrolled!'
@@ -941,8 +929,8 @@ module.exports = async function (fastify) {
   });
 
   // Helper: Synchronize Shopify Order status (especially cancellations) to DGRP plans
-  async function syncShopifyCancellations(plans = [], db) {
-    if (!Array.isArray(plans) || plans.length === 0 || !db) return plans;
+  async function syncShopifyCancellations(plans = []) {
+    if (!Array.isArray(plans) || plans.length === 0 || !dgrpDb.getPool()) return plans;
 
     // Filter plans that have a shopify_order_id and are not already marked 'cancelled'
     // Only plans that are still open (not cancelled, dispatched or delivered) follow a Shopify
@@ -1010,19 +998,8 @@ module.exports = async function (fastify) {
           // Atomic: only the request that actually changes the status sends the event, so busy
           // page loads checking the same plan at once cannot send "Plan Cancelled" twice.
           try {
-            const upd = await db.collection('dgrp_plans').updateOne(
-              { _id: p._id, 'financials.status': { $ne: 'cancelled' } },
-              {
-                $set: {
-                  'financials.status': 'cancelled',
-                  cancellation: p.cancellation,
-                  'installments.$[pend].status': 'cancelled',
-                  updated_at: new Date()
-                }
-              },
-              { arrayFilters: [{ 'pend.status': 'pending' }] }
-            );
-            if (upd.modifiedCount === 1) {
+            const cancelRes = await dgrpDb.cancelPlanIfNotCancelled(p._id, p.cancellation);
+            if (cancelRes?.modified) {
               // WebEngage: cancellation detected from Shopify
               sendDgrpEvent('plan_cancelled', p, {
                 cancel_reason: p.cancellation.cancel_reason,
@@ -1046,20 +1023,14 @@ module.exports = async function (fastify) {
   // =========================================================================
   fastify.get('/user-plans', async (request, reply) => {
     try {
-      const db = fastify.mongo?.db;
-      if (!db) return reply.code(500).send({ error: 'Database unavailable' });
+      if (!dgrpDb.getPool()) return reply.code(500).send({ error: 'Database unavailable' });
 
       // Plans of the signed-in customer only (identity from the login token; any mobile, email,
       // user_id or plan in the query string is ignored for access). The page highlights ?plan= itself.
-      const query = plansFilterFor(request.customer);
-
-      const rawPlans = await db.collection('dgrp_plans')
-        .find(query)
-        .sort({ created_at: -1 })
-        .toArray();
+      const rawPlans = await dgrpDb.findPlansForCustomer(request.customer);
 
       // Synchronize any Shopify cancellations
-      const plans = await syncShopifyCancellations(rawPlans, db);
+      const plans = await syncShopifyCancellations(rawPlans);
 
       const currentGoldRate = await getCurrentGoldRate();
       // Today's rate for each plan's own purity, so it is compared like for like with the lock.
@@ -1159,7 +1130,7 @@ module.exports = async function (fastify) {
 
   // Best effort: record an installment / pre-close payment on the plan's Shopify order so its
   // financial status follows the plan. Failures are noted on the plan, never block the customer.
-  async function recordShopifyPayment(db, plan, amount, label, paymentId) {
+  async function recordShopifyPayment(plan, amount, label, paymentId) {
     if (!plan?.shopify_order_id) return;
     try {
       const res = await shopifyAdminFetch(`
@@ -1178,41 +1149,25 @@ module.exports = async function (fastify) {
       const errs = res?.orderCreateManualPayment?.userErrors || [];
       if (errs.length) throw new Error(errs.map((e) => e.message).join('; '));
     } catch (err) {
-      await db.collection('dgrp_plans').updateOne(
-        { _id: plan._id },
-        { $push: { shopify_payment_sync_errors: { label, amount, payment_id: paymentId, error: String(err?.message || err), at: new Date() } } }
-      ).catch(() => {});
+      await dgrpDb.appendShopifyPaymentSyncError(plan._id, {
+        label,
+        amount,
+        payment_id: paymentId,
+        error: String(err?.message || err),
+        at: new Date(),
+      });
     }
-  }
-
-  // Claim filter for a payment order: unused, or claimed by a verify that died (lease expired).
-  const claimable = (razorpay_order_id) => ({
-    razorpay_order_id,
-    $or: [{ consumed_at: { $exists: false } }, { consumed_at: { $lt: new Date(Date.now() - CLAIM_LEASE_MS) } }],
-  });
-  const releasePaymentClaim = (db, razorpay_order_id, err) => db.collection('dgrp_payment_orders').updateOne(
-    { razorpay_order_id },
-    { $unset: { consumed_at: '' }, $set: { last_error: String(err?.message || err), last_error_at: new Date() } }
-  ).catch(() => {});
-
-  // Marks a captured payment that could not be applied, so the team can resolve it by hand.
-  async function flagPaymentForReview(db, razorpay_order_id, reason) {
-    await db.collection('dgrp_payment_orders').updateOne(
-      { razorpay_order_id },
-      { $set: { needs_review: true, review_reason: reason, flagged_at: new Date() } }
-    ).catch(() => {});
   }
 
   fastify.post('/installment/create-order', async (request, reply) => {
     try {
-      const db = fastify.mongo?.db;
-      if (!db) return reply.code(500).send({ error: 'Database unavailable' });
+      if (!dgrpDb.getPool()) return reply.code(500).send({ error: 'Database unavailable' });
 
       const { plan_id, installment_number } = request.body || {};
       if (installment_number === undefined || installment_number === null) {
         return reply.code(400).send({ error: 'plan_id and installment_number are required' });
       }
-      const plan = await loadOwnedPlan(db, request, reply, plan_id);
+      const plan = await loadOwnedPlan(request, reply, plan_id);
       if (!plan) return;
       if (plan.financials?.status !== 'active') {
         return reply.code(409).send({ error: 'This plan is not active, so installments cannot be paid' });
@@ -1240,9 +1195,11 @@ module.exports = async function (fastify) {
       }
 
       // Reuse an open order for this installment only when the payable amount still matches.
-      const open = await db.collection('dgrp_payment_orders').findOne({
-        kind: 'installment', plan_id: String(plan._id), installment_number: n, amount: quote.payableAmount,
-        consumed_at: { $exists: false }, created_at: { $gt: new Date(Date.now() - ORDER_TTL_MS) },
+      const open = await dgrpDb.findOpenInstallmentOrder({
+        planId: plan._id,
+        installmentNumber: n,
+        amount: quote.payableAmount,
+        sinceDate: new Date(Date.now() - ORDER_TTL_MS),
       });
       if (open) {
         return {
@@ -1264,7 +1221,7 @@ module.exports = async function (fastify) {
       if (!rz.ok) return reply.code(500).send({ error: 'Failed to create payment order', details: rz.error });
 
       // Bind this payment order to the plan, installment and amount (checked on verify).
-      await db.collection('dgrp_payment_orders').insertOne({
+      await dgrpDb.insertPaymentOrder({
         razorpay_order_id: rz.order.id,
         kind: 'installment',
         plan_id: String(plan._id),
@@ -1306,16 +1263,15 @@ module.exports = async function (fastify) {
   // ──────────────────────────────────────────────────────────────────────────
   fastify.post('/installment/verify', async (request, reply) => {
     try {
-      const db = fastify.mongo?.db;
-      if (!db) return reply.code(500).send({ error: 'Database unavailable' });
+      if (!dgrpDb.getPool()) return reply.code(500).send({ error: 'Database unavailable' });
 
       const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = request.body || {};
       const isValid = verifyRazorpaySignature(razorpay_order_id, razorpay_payment_id, razorpay_signature);
       if (!isValid) return reply.code(400).send({ error: 'Invalid payment signature' });
 
-      const order = await db.collection('dgrp_payment_orders').findOne({ razorpay_order_id, kind: 'installment' });
+      const order = await dgrpDb.findPaymentOrder(razorpay_order_id, 'installment');
       if (!order) return reply.code(400).send({ error: 'Payment order not found' });
-      const plan = await loadOwnedPlan(db, request, reply, order.plan_id);
+      const plan = await loadOwnedPlan(request, reply, order.plan_id);
       if (!plan) return;
       const n = Number(order.installment_number);
 
@@ -1333,67 +1289,32 @@ module.exports = async function (fastify) {
 
       // Quote expiry guard (same as advance & pre-close): prevents paying a stale rate/grace quote later.
       if (isExpired(order.created_at)) {
-        await flagPaymentForReview(db, razorpay_order_id, 'Installment paid after the payment quote expired');
+        await dgrpDb.flagPaymentOrderForReview(razorpay_order_id, 'Installment paid after the payment quote expired');
         return reply.code(409).send({ error: 'This payment session expired before confirmation. Your payment is safe: our team will contact you.' });
       }
 
       // Each payment order can be used once (lease: a verify that died can be retried).
-      const claim = await db.collection('dgrp_payment_orders').updateOne(
-        claimable(razorpay_order_id),
-        { $set: { consumed_at: new Date(), razorpay_payment_id } }
+      const claimed = await dgrpDb.claimPaymentOrder(
+        razorpay_order_id,
+        razorpay_payment_id,
+        new Date(Date.now() - CLAIM_LEASE_MS)
       );
-      if (claim.modifiedCount !== 1) return reply.code(409).send({ error: 'This payment has already been used' });
+      if (!claimed) return reply.code(409).send({ error: 'This payment has already been used' });
 
-      // Apply atomically, only to an active plan whose installment is still pending.
-      const now = new Date();
-      let upd;
+      // Apply atomically in a single PostgreSQL transaction.
+      let appliedRes;
       try {
-        const setFields = {
-          'installments.$.status': 'paid',
-          'installments.$.paid_at': now,
-          'installments.$.paid_amount': Number(order.amount),
-          'installments.$.is_defaulter': Boolean(order.is_defaulter),
-          'installments.$.default_rate_surcharge': Number(order.default_rate_surcharge || 0),
-          'installments.$.applied_gold_rate': order.applied_gold_rate || null,
-          'installments.$.razorpay_order_id': razorpay_order_id,
-          'installments.$.razorpay_payment_id': razorpay_payment_id,
-          updated_at: now,
-        };
-        if (order.is_defaulter) setFields.is_defaulter = true;
-        upd = await db.collection('dgrp_plans').updateOne(
-          { _id: plan._id, 'financials.status': 'active', installments: { $elemMatch: { installment_number: n, status: 'pending' } } },
-          {
-            $set: setFields,
-            $inc: { 'financials.total_paid': Number(order.amount) },
-          }
-        );
+        appliedRes = await dgrpDb.applyInstallmentPaymentAtomically(plan._id, n, order, razorpay_payment_id);
       } catch (dbErr) {
-        await releasePaymentClaim(db, razorpay_order_id, dbErr); // let the retry apply it
+        await dgrpDb.releasePaymentOrderClaim(razorpay_order_id, dbErr);
         throw dbErr;
       }
-      if (upd.matchedCount !== 1) {
-        await flagPaymentForReview(db, razorpay_order_id, 'Plan not active or installment not pending at verify');
+      if (!appliedRes?.matched) {
+        await dgrpDb.flagPaymentOrderForReview(razorpay_order_id, 'Plan not active or installment not pending at verify');
         return reply.code(409).send({ error: 'Your payment was received but could not be applied to this plan automatically. Our team will contact you.' });
       }
 
-      // Pending balance and completion from the saved plan (sum of remaining unpaid base installments
-      // so any defaulter rate surcharge paid for one month does not reduce future installments).
-      const fresh = await db.collection('dgrp_plans').findOne({ _id: plan._id });
-      const monthly = (fresh.installments || []).filter(i => Number(i.installment_number) > 0);
-      const allPaid = monthly.length > 0 && monthly.every(i => i.status === 'paid');
-      const totalPaid = Number(fresh.financials?.total_paid || 0);
-      const pending = monthly
-        .filter(i => i.status === 'pending')
-        .reduce((sum, i) => sum + Number(i.amount || 0), 0);
-      const newStatus = allPaid ? 'completed' : 'active';
-      const statusUpd = await db.collection('dgrp_plans').updateOne(
-        { _id: plan._id, 'financials.status': 'active' },
-        { $set: { 'financials.amount_pending': pending, 'financials.status': newStatus } }
-      );
-
-      // WebEngage: payment received (+ plan completed when this was the last installment; only the
-      // request that actually moved the plan to completed sends it, so it can't be sent twice)
-      const updatedPlan = { ...fresh, financials: { ...fresh.financials, amount_pending: pending, status: newStatus } };
+      const { plan: updatedPlan, totalPaid, pending, newStatus, completedNow, now } = appliedRes;
       const paidIns = updatedPlan.installments.find(i => Number(i.installment_number) === n);
       sendDgrpEvent('payment_success', updatedPlan, {
         installment_number: n,
@@ -1401,8 +1322,8 @@ module.exports = async function (fastify) {
         payment_amount: Number(order.amount),
         paid_at: now,
       });
-      if (allPaid && statusUpd.modifiedCount === 1) sendDgrpEvent('plan_completed', updatedPlan);
-      await recordShopifyPayment(db, fresh, Number(order.amount), paidIns?.label || `Installment ${n}`, razorpay_payment_id);
+      if (completedNow) sendDgrpEvent('plan_completed', updatedPlan);
+      await recordShopifyPayment(updatedPlan, Number(order.amount), paidIns?.label || `Installment ${n}`, razorpay_payment_id);
 
       return {
         success: true,
@@ -1430,10 +1351,9 @@ module.exports = async function (fastify) {
   // ──────────────────────────────────────────────────────────────────────────
   fastify.post('/preclose/calculate', async (request, reply) => {
     try {
-      const db = fastify.mongo?.db;
-      if (!db) return reply.code(500).send({ error: 'Database unavailable' });
+      if (!dgrpDb.getPool()) return reply.code(500).send({ error: 'Database unavailable' });
 
-      const plan = await loadOwnedPlan(db, request, reply, (request.body || {}).plan_id);
+      const plan = await loadOwnedPlan(request, reply, (request.body || {}).plan_id);
       if (!plan) return;
       const q = await precloseQuote(plan);
       if (!q.todayRate) return reply.code(503).send({ error: 'Today\'s gold rate is not available. Please try again later.' });
@@ -1475,10 +1395,9 @@ module.exports = async function (fastify) {
   // ──────────────────────────────────────────────────────────────────────────
   fastify.post('/preclose/create-order', async (request, reply) => {
     try {
-      const db = fastify.mongo?.db;
-      if (!db) return reply.code(500).send({ error: 'Database unavailable' });
+      if (!dgrpDb.getPool()) return reply.code(500).send({ error: 'Database unavailable' });
 
-      const plan = await loadOwnedPlan(db, request, reply, (request.body || {}).plan_id);
+      const plan = await loadOwnedPlan(request, reply, (request.body || {}).plan_id);
       if (!plan) return;
       if (plan.financials?.status !== 'active') {
         return reply.code(409).send({ error: 'Only an active plan can be pre-closed' });
@@ -1491,11 +1410,13 @@ module.exports = async function (fastify) {
       if (q.pending <= 0) return reply.code(400).send({ error: 'Plan is already fully paid' });
 
       // Reuse an open pre-close order with the same quote, so a customer never has two to pay.
-      const open = await db.collection('dgrp_payment_orders').findOne({
-        kind: 'preclose', plan_id: String(plan._id), amount: q.pending, gold_savings: q.goldSavings,
-        default_rate_surcharge: q.defaultRateSurcharge,
-        total_paid_at_quote: q.totalPaid, consumed_at: { $exists: false },
-        created_at: { $gt: new Date(Date.now() - ORDER_TTL_MS) },
+      const open = await dgrpDb.findOpenPrecloseOrder({
+        planId: plan._id,
+        amount: q.pending,
+        goldSavings: q.goldSavings,
+        defaultRateSurcharge: q.defaultRateSurcharge,
+        totalPaidAtQuote: q.totalPaid,
+        sinceDate: new Date(Date.now() - ORDER_TTL_MS),
       });
       if (open) {
         return {
@@ -1518,7 +1439,7 @@ module.exports = async function (fastify) {
       if (!rz.ok) return reply.code(500).send({ error: 'Failed to create preclose order', details: rz.error });
 
       // Bind the order to this plan, amount, savings and the balance it was quoted against.
-      await db.collection('dgrp_payment_orders').insertOne({
+      await dgrpDb.insertPaymentOrder({
         razorpay_order_id: rz.order.id,
         kind: 'preclose',
         plan_id: String(plan._id),
@@ -1561,16 +1482,15 @@ module.exports = async function (fastify) {
   // ──────────────────────────────────────────────────────────────────────────
   fastify.post('/preclose/verify', async (request, reply) => {
     try {
-      const db = fastify.mongo?.db;
-      if (!db) return reply.code(500).send({ error: 'Database unavailable' });
+      if (!dgrpDb.getPool()) return reply.code(500).send({ error: 'Database unavailable' });
 
       const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = request.body || {};
       const isValid = verifyRazorpaySignature(razorpay_order_id, razorpay_payment_id, razorpay_signature);
       if (!isValid) return reply.code(400).send({ error: 'Invalid payment signature' });
 
-      const order = await db.collection('dgrp_payment_orders').findOne({ razorpay_order_id, kind: 'preclose' });
+      const order = await dgrpDb.findPaymentOrder(razorpay_order_id, 'preclose');
       if (!order) return reply.code(400).send({ error: 'Payment order not found' });
-      const plan = await loadOwnedPlan(db, request, reply, order.plan_id);
+      const plan = await loadOwnedPlan(request, reply, order.plan_id);
       if (!plan) return;
 
       // Retry / double click: already pre-closed with this payment.
@@ -1580,57 +1500,32 @@ module.exports = async function (fastify) {
 
       // A pre-close quote is only honoured for ORDER_TTL_MS (no paying a stale low-rate quote later).
       if (isExpired(order.created_at)) {
-        await flagPaymentForReview(db, razorpay_order_id, 'Pre-close paid after the quote expired');
+        await dgrpDb.flagPaymentOrderForReview(razorpay_order_id, 'Pre-close paid after the quote expired');
         return reply.code(409).send({ error: 'This pre-close quote expired before the payment was confirmed. Your payment is safe: our team will contact you.' });
       }
 
-      const claim = await db.collection('dgrp_payment_orders').updateOne(
-        claimable(razorpay_order_id),
-        { $set: { consumed_at: new Date(), razorpay_payment_id } }
+      const claimed = await dgrpDb.claimPaymentOrder(
+        razorpay_order_id,
+        razorpay_payment_id,
+        new Date(Date.now() - CLAIM_LEASE_MS)
       );
-      if (claim.modifiedCount !== 1) return reply.code(409).send({ error: 'This payment has already been used' });
+      if (!claimed) return reply.code(409).send({ error: 'This payment has already been used' });
 
-      // Apply atomically, only if the plan is still active and nothing was paid since the quote.
-      const now = new Date();
-      let upd;
+      // Apply atomically in a single PostgreSQL transaction.
+      let appliedRes;
       try {
-      const precloseSet = {
-        'installments.$[p].status': 'pre_closed',
-        'installments.$[p].paid_at': now,
-        'financials.total_paid': Number(order.total_paid_at_quote) + Number(order.amount),
-        'financials.amount_pending': 0,
-        'financials.status': 'pre_closed',
-        pre_closure: {
-          is_preclosed: true,
-          preclosed_at: now,
-          closing_gold_rate: order.closing_gold_rate,
-          applied_gold_rate: order.applied_gold_rate || order.closing_gold_rate,
-          is_defaulter: Boolean(order.is_defaulter),
-          default_rate_surcharge: Number(order.default_rate_surcharge || 0),
-          gold_savings_applied: Number(order.gold_savings || 0),
-          preclose_paid_amount: Number(order.amount),
-          razorpay_order_id,
-          razorpay_payment_id
-        },
-        updated_at: now
-      };
-      if (order.is_defaulter) precloseSet.is_defaulter = true;
-      upd = await db.collection('dgrp_plans').updateOne(
-        { _id: plan._id, 'financials.status': 'active', 'financials.total_paid': Number(order.total_paid_at_quote) },
-        { $set: precloseSet },
-        { arrayFilters: [{ 'p.status': 'pending' }] }
-      );
+        appliedRes = await dgrpDb.applyPreclosePaymentAtomically(plan._id, order, razorpay_payment_id);
       } catch (dbErr) {
-        await releasePaymentClaim(db, razorpay_order_id, dbErr); // let the retry apply it
+        await dgrpDb.releasePaymentOrderClaim(razorpay_order_id, dbErr);
         throw dbErr;
       }
-      if (upd.matchedCount !== 1) {
-        await flagPaymentForReview(db, razorpay_order_id, 'Plan not active or balance changed since the pre-close quote');
+      if (!appliedRes?.matched) {
+        await dgrpDb.flagPaymentOrderForReview(razorpay_order_id, 'Plan not active or balance changed since the pre-close quote');
         return reply.code(409).send({ error: 'Your payment was received but the plan could not be pre-closed automatically. Our team will contact you.' });
       }
 
       // WebEngage: pre-closed (fully paid), with the gold-rate savings
-      const fresh = await db.collection('dgrp_plans').findOne({ _id: plan._id });
+      const { plan: fresh, now } = appliedRes;
       sendDgrpEvent('preclose_success', fresh, {
         payment_amount: Number(order.amount),
         gold_savings: Number(order.gold_savings || 0),
@@ -1638,7 +1533,7 @@ module.exports = async function (fastify) {
         closing_gold_rate: order.closing_gold_rate,
         paid_at: now,
       });
-      await recordShopifyPayment(db, fresh, Number(order.amount), 'Pre-closure', razorpay_payment_id);
+      await recordShopifyPayment(fresh, Number(order.amount), 'Pre-closure', razorpay_payment_id);
       // Best-effort Shopify tag/note so finance knows a pre-close gold rate savings or defaulter surcharge was applied.
       if (fresh?.shopify_order_id && (Number(order.gold_savings || 0) > 0 || Number(order.default_rate_surcharge || 0) > 0)) {
         const tag = Number(order.gold_savings || 0) > 0 ? 'DGRP Pre-Closed (Rate Drop)' : 'DGRP Pre-Closed (Defaulter)';
@@ -1669,9 +1564,8 @@ module.exports = async function (fastify) {
   // Read-only dry run: claims and sends nothing, and returns no customer contact details.
   fastify.get('/admin/reminders/preview', async (request, reply) => {
     try {
-      const db = fastify.mongo?.db;
-      if (!db) return reply.code(500).send({ error: 'Database unavailable' });
-      const result = await runDgrpReminders(db, { dryRun: true });
+      if (!dgrpDb.getPool()) return reply.code(500).send({ error: 'Database unavailable' });
+      const result = await runDgrpReminders(null, { dryRun: true });
       return {
         enabled: process.env.DGRP_REMINDERS_ENABLED === 'true',
         scanned: result.scanned,
@@ -1686,63 +1580,8 @@ module.exports = async function (fastify) {
   // GET /api/dgrp/admin/stats — Analytics & KPIs for dashboard
   fastify.get('/admin/stats', async (request, reply) => {
     try {
-      const db = fastify.mongo?.db;
-      if (!db) return reply.code(500).send({ error: 'Database unavailable' });
-
-      const plansCollection = db.collection('dgrp_plans');
-
-      const totalPlans = await plansCollection.countDocuments();
-      const activePlans = await plansCollection.countDocuments({ 'financials.status': 'active' });
-      const completedPlans = await plansCollection.countDocuments({ 'financials.status': 'completed' });
-      const preclosedPlans = await plansCollection.countDocuments({ 'financials.status': 'pre_closed' });
-      const cancelledPlans = await plansCollection.countDocuments({ 'financials.status': 'cancelled' });
-      const dispatchedPlans = await plansCollection.countDocuments({ 'financials.status': 'dispatched' });
-      const deliveredPlans = await plansCollection.countDocuments({ 'financials.status': 'delivered' });
-
-      const nonCancelledForDefault = await plansCollection
-        .find(
-          { 'financials.status': { $ne: 'cancelled' }, 'cancellation.is_cancelled': { $ne: true } },
-          { projection: { is_defaulter: 1, installments: 1 } }
-        )
-        .toArray();
-      const defaulterPlans = nonCancelledForDefault.filter((p) => isPlanDefaulted(p)).length;
-
-      const aggregation = await plansCollection.aggregate([
-        {
-          $match: { 'financials.status': { $ne: 'cancelled' } }
-        },
-        {
-          $group: {
-            _id: null,
-            totalLockedValue: { $sum: '$financials.original_product_price' },
-            totalAdvanceCollected: { $sum: '$financials.advance_amount' },
-            totalCollected: { $sum: '$financials.total_paid' },
-            totalPending: { $sum: '$financials.amount_pending' }
-          }
-        }
-      ]).toArray();
-
-      const stats = aggregation[0] || {
-        totalLockedValue: 0,
-        totalAdvanceCollected: 0,
-        totalCollected: 0,
-        totalPending: 0
-      };
-
-      return {
-        total_plans: totalPlans,
-        active_plans: activePlans,
-        completed_plans: completedPlans,
-        preclosed_plans: preclosedPlans,
-        cancelled_plans: cancelledPlans,
-        dispatched_plans: dispatchedPlans,
-        delivered_plans: deliveredPlans,
-        defaulter_plans: defaulterPlans,
-        total_locked_value: stats.totalLockedValue,
-        total_advance_collected: stats.totalAdvanceCollected,
-        total_collected: stats.totalCollected,
-        total_pending: stats.totalPending
-      };
+      if (!dgrpDb.getPool()) return reply.code(500).send({ error: 'Database unavailable' });
+      return await dgrpDb.getAdminStats(isPlanDefaulted);
     } catch (error) {
       request.log.error(error);
       return reply.code(500).send({ error: error.message });
@@ -1752,8 +1591,7 @@ module.exports = async function (fastify) {
   // GET /api/dgrp/admin/plans — Filterable, paginated table of plans
   fastify.get('/admin/plans', async (request, reply) => {
     try {
-      const db = fastify.mongo?.db;
-      if (!db) return reply.code(500).send({ error: 'Database unavailable' });
+      if (!dgrpDb.getPool()) return reply.code(500).send({ error: 'Database unavailable' });
 
       const {
         status,
@@ -1762,32 +1600,7 @@ module.exports = async function (fastify) {
         limit = 20
       } = request.query;
 
-      const query = {};
-
       const isDefaulterFilter = String(status || '') === 'defaulter';
-      if (isDefaulterFilter) {
-        query['financials.status'] = { $ne: 'cancelled' };
-        query['cancellation.is_cancelled'] = { $ne: true };
-      } else if (status && status !== 'all') {
-        query['financials.status'] = String(status);
-      }
-
-      if (search && String(search).trim()) {
-        // Escape the search text so it is matched literally (no regex injection / ReDoS).
-        const s = String(search).trim().slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const cleanS = String(search).trim().replace(/^[#\s]+/, ''); // exact-match value (not a regex)
-        query.$or = [
-          { plan_code: { $regex: s, $options: 'i' } },
-          { shopify_order_name: { $regex: s, $options: 'i' } },
-          { shopify_order_name: `#${cleanS}` },
-          { 'customer.mobile': { $regex: s, $options: 'i' } },
-          { 'customer.email': { $regex: s, $options: 'i' } },
-          { 'customer.first_name': { $regex: s, $options: 'i' } },
-          { 'customer.last_name': { $regex: s, $options: 'i' } },
-          { 'product.title': { $regex: s, $options: 'i' } }
-        ];
-      }
-
       const lim = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
       const pg = Math.max(1, parseInt(page, 10) || 1);
       const skip = (pg - 1) * lim;
@@ -1795,26 +1608,27 @@ module.exports = async function (fastify) {
       let syncedPlans;
       let total;
       if (isDefaulterFilter) {
-        const allCandidates = await db.collection('dgrp_plans')
-          .find(query)
-          .sort({ created_at: -1 })
-          .toArray();
+        const { rows: allCandidates } = await dgrpDb.listAdminPlans({
+          status,
+          search,
+          skip: 0,
+          limit: 0,
+          isDefaulterFilter: true,
+        });
         const defaultedAll = allCandidates.filter((p) => isPlanDefaulted(p));
         total = defaultedAll.length;
-        syncedPlans = await syncShopifyCancellations(defaultedAll.slice(skip, skip + lim), db);
+        syncedPlans = await syncShopifyCancellations(defaultedAll.slice(skip, skip + lim));
         syncedPlans = syncedPlans.filter((p) => p.financials?.status !== 'cancelled');
       } else {
-        const [rawPlans, totalCount] = await Promise.all([
-          db.collection('dgrp_plans')
-            .find(query)
-            .sort({ created_at: -1 })
-            .skip(skip)
-            .limit(lim)
-            .toArray(),
-          db.collection('dgrp_plans').countDocuments(query)
-        ]);
+        const { rows: rawPlans, total: totalCount } = await dgrpDb.listAdminPlans({
+          status,
+          search,
+          skip,
+          limit: lim,
+          isDefaulterFilter: false,
+        });
         total = totalCount;
-        syncedPlans = await syncShopifyCancellations(rawPlans, db);
+        syncedPlans = await syncShopifyCancellations(rawPlans);
       }
 
       const plans = syncedPlans.map((p) => {
@@ -1843,8 +1657,7 @@ module.exports = async function (fastify) {
   // PATCH /api/dgrp/admin/plans/:id/status — Update fulfillment / order status
   fastify.patch('/admin/plans/:id/status', async (request, reply) => {
     try {
-      const db = fastify.mongo?.db;
-      if (!db) return reply.code(500).send({ error: 'Database unavailable' });
+      if (!dgrpDb.getPool()) return reply.code(500).send({ error: 'Database unavailable' });
 
       const { id } = request.params;
       const { status, note, cancel_reason } = request.body || {};
@@ -1862,41 +1675,28 @@ module.exports = async function (fastify) {
         return reply.code(400).send({ error: `Status must be one of: ${Object.keys(ALLOWED_FROM).join(', ')}` });
       }
 
-      const { ObjectId } = require('mongodb');
-      if (!ObjectId.isValid(String(id))) return reply.code(400).send({ error: 'Invalid plan id' });
-      const planId = new ObjectId(String(id));
-      const now = new Date();
-      const updateFields = {
-        'financials.status': status,
-        admin_note: note || '',
-        updated_at: now
-      };
-      const options = {};
-      if (status === 'cancelled') {
-        const existingForCancel = await db.collection('dgrp_plans').findOne({ _id: planId });
-        if (!existingForCancel) return reply.code(404).send({ error: 'Plan not found' });
-        const cancelCalc = computeCancellationBreakdown(existingForCancel, now);
-        updateFields.cancellation = {
-          is_cancelled: true,
-          cancelled_at: now,
-          cancel_reason: cancel_reason || note || 'Cancelled by admin',
-          ...cancelCalc,
-        };
-        // Pending installments are cancelled too, so a cancelled plan can never be paid.
-        updateFields['installments.$[p].status'] = 'cancelled';
-        options.arrayFilters = [{ 'p.status': 'pending' }];
+      if (!dgrpDb.isValidPlanId(String(id || ''))) {
+        return reply.code(400).send({ error: 'Invalid plan id' });
       }
 
-      // Atomic: only applies when the plan is in an allowed state right now.
-      const upd = await db.collection('dgrp_plans').updateOne(
-        { _id: planId, 'financials.status': { $in: ALLOWED_FROM[status] } },
-        { $set: updateFields },
-        options
-      );
-      if (upd.matchedCount !== 1) {
-        const current = await db.collection('dgrp_plans').findOne({ _id: planId }, { projection: { 'financials.status': 1 } });
-        if (!current) return reply.code(404).send({ error: 'Plan not found' });
-        const from = current.financials?.status || 'unknown';
+      const upd = await dgrpDb.updatePlanStatusAtomically(String(id).trim(), {
+        status,
+        allowedFrom: ALLOWED_FROM[status],
+        note: note || '',
+        buildCancellation: (existing, now) => {
+          const cancelCalc = computeCancellationBreakdown(existing, now);
+          return {
+            is_cancelled: true,
+            cancelled_at: now,
+            cancel_reason: cancel_reason || note || 'Cancelled by admin',
+            ...cancelCalc,
+          };
+        },
+      });
+
+      if (!upd.ok) {
+        if (upd.reason === 'not_found') return reply.code(404).send({ error: 'Plan not found' });
+        const from = upd.from || 'unknown';
         const why = status !== 'cancelled' && from === 'active'
           ? 'the plan still has unpaid installments'
           : status === 'delivered' && ['completed', 'pre_closed'].includes(from)
@@ -1907,13 +1707,14 @@ module.exports = async function (fastify) {
 
       // WebEngage + Shopify order cancel sync (best-effort) on cancellation
       if (status === 'cancelled') {
-        const cancelledPlan = await db.collection('dgrp_plans').findOne({ _id: planId });
+        const cancelledPlan = upd.plan;
+        const cancelObj = upd.cancellation;
         sendDgrpEvent('plan_cancelled', cancelledPlan, {
-          cancel_reason: updateFields.cancellation.cancel_reason,
-          cancelled_at: now,
-          within_48h: updateFields.cancellation.within_48h,
-          cancellation_fee: updateFields.cancellation.cancellation_fee,
-          refund_amount: updateFields.cancellation.refund_amount,
+          cancel_reason: cancelObj.cancel_reason,
+          cancelled_at: cancelObj.cancelled_at,
+          within_48h: cancelObj.within_48h,
+          cancellation_fee: cancelObj.cancellation_fee,
+          refund_amount: cancelObj.refund_amount,
         });
         if (cancelledPlan?.shopify_order_id) {
           shopifyAdminFetch(
@@ -1928,13 +1729,13 @@ module.exports = async function (fastify) {
               reason: 'CUSTOMER',
               refund: false, // refunds follow DGRP 48h / 10% fee policy and are processed separately
               restock: true,
-              staffNote: `DGRP cancelled (${updateFields.cancellation.within_48h ? 'within 48h - free' : `after 48h - fee ₹${updateFields.cancellation.cancellation_fee}`}; refund ₹${updateFields.cancellation.refund_amount})`,
+              staffNote: `DGRP cancelled (${cancelObj.within_48h ? 'within 48h - free' : `after 48h - fee ₹${cancelObj.cancellation_fee}`}; refund ₹${cancelObj.refund_amount})`,
             }
           ).catch((e) => request.log.warn(`[DGRP] Shopify orderCancel failed (non-fatal): ${e.message}`));
         }
       }
 
-      return { success: true, message: 'Status updated', cancellation: updateFields.cancellation || null };
+      return { success: true, message: 'Status updated', cancellation: upd.cancellation || null };
     } catch (error) {
       request.log.error(error);
       return reply.code(500).send({ error: error.message });

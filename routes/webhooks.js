@@ -9,6 +9,7 @@ const crypto = require('crypto');
 const returnsLib = require('../lib/returns');
 const { sendDgrpEvent } = require('../lib/dgrpEvents');
 const { computeCancellationBreakdown } = require('../lib/dgrpPricing');
+const dgrpDb = require('../lib/dgrpDb');
 
 async function routes(fastify, options) {
 
@@ -549,19 +550,12 @@ async function routes(fastify, options) {
       const cancelledAt = payload.cancelled_at || new Date().toISOString();
       const cancelReason = payload.cancel_reason || 'Cancelled in Shopify';
 
-      const db = fastify.mongo?.db;
-      if (db && (orderId || orderName)) {
-        const query = {
-          $or: [
-            ...(orderId ? [{ shopify_order_id: String(orderId) }] : []),
-            ...(orderName ? [{ shopify_order_name: String(orderName) }] : [])
-          ]
-        };
-
-        const matchingPlans = await db.collection('dgrp_plans').find({
-          ...query,
-          'financials.status': { $ne: 'cancelled' },
-        }).toArray();
+      if (dgrpDb.getPool() && (orderId || orderName)) {
+        const matchingPlans = await dgrpDb.findPlansByOrderRefs({
+          orderIds: [orderId, payload.id],
+          orderNames: [orderName],
+          excludeCancelled: true,
+        });
 
         let updatedCount = 0;
         for (const plan of matchingPlans) {
@@ -572,19 +566,8 @@ async function routes(fastify, options) {
             cancel_reason: cancelReason,
             ...cancelCalc,
           };
-          const upd = await db.collection('dgrp_plans').updateOne(
-            { _id: plan._id, 'financials.status': { $ne: 'cancelled' } },
-            {
-              $set: {
-                'financials.status': 'cancelled',
-                cancellation,
-                'installments.$[elem].status': 'cancelled',
-                updated_at: new Date(),
-              },
-            },
-            { arrayFilters: [{ 'elem.status': 'pending' }] }
-          );
-          if (upd.modifiedCount === 1) {
+          const res = await dgrpDb.cancelPlanIfNotCancelled(plan._id, cancellation);
+          if (res?.modified) {
             updatedCount += 1;
             sendDgrpEvent('plan_cancelled', {
               ...plan,
