@@ -9,6 +9,7 @@ const { sendDgrpEvent } = require('../lib/dgrpEvents');
 const { computeCancellationBreakdown } = require('../lib/dgrpPricing');
 const { normalizeConvExpLog, saveOptiPhoenix } = require('../lib/optiphoenix');
 const { findInvoiceForOrder, findInvoicesForOrders, renderInvoicePdf, getOrderSpecs } = require('../lib/ornaverseInvoice');
+const { getCustomerCredits, renderCreditPdf } = require('../lib/ornaverseCredits');
 
 // ERP milestone → "Invoice" (just before Dispatch) or "Dispatch".
 // Checks the ERP's ORIGINAL text (reason_status_description) first, because
@@ -1822,6 +1823,46 @@ async function routes(fastify, options) {
     } catch (err) {
       console.error('[Backend POST /returns] Failed:', err);
       return reply.code(500).send({ error: 'Failed to create return request' });
+    }
+  });
+
+  // GET /api/customer/credits — store credits available in OrnaVerse (credit notes, exchange/buyback
+  // credit, advances, scheme balances), matched by the Shopify customer id. See lib/ornaverseCredits.js.
+  fastify.get('/credits', async (request, reply) => {
+    const accessToken = getAccessToken(request);
+    if (!accessToken || accessToken.startsWith('simulated_')) {
+      return reply.code(401).send({ error: 'Unauthorized' });
+    }
+    try {
+      const customerId = await resolveCustomerId(accessToken);
+      if (!customerId) return reply.code(401).send({ error: 'Unauthorized' });
+      return await getCustomerCredits(customerId.split('/').pop());
+    } catch (err) {
+      console.error('[Backend GET /credits] Failed:', err);
+      return reply.code(502).send({ error: 'Could not load your credits right now. Please try again shortly.' });
+    }
+  });
+
+  // GET /api/customer/credits/:id/pdf — the OrnaVerse document (credit note, receipt…) for one of this customer's credits.
+  fastify.get('/credits/:id/pdf', async (request, reply) => {
+    const accessToken = getAccessToken(request);
+    if (!accessToken || accessToken.startsWith('simulated_')) {
+      return reply.code(401).send({ error: 'Unauthorized' });
+    }
+    try {
+      const customerId = await resolveCustomerId(accessToken);
+      if (!customerId) return reply.code(401).send({ error: 'Unauthorized' });
+      const { pdf, credit } = await renderCreditPdf(customerId.split('/').pop(), request.params.id);
+      const safeName = String(credit.documentNo || `credit-${credit.id}`).replace(/[^A-Za-z0-9._-]/g, '_');
+      return reply
+        .header('Content-Type', 'application/pdf')
+        .header('Content-Disposition', `attachment; filename="${safeName}.pdf"`)
+        .header('Cache-Control', 'private, no-store')
+        .send(pdf);
+    } catch (err) {
+      if (err.statusCode === 404) return reply.code(404).send({ error: err.message });
+      console.error('[Backend GET /credits/:id/pdf] Failed:', err);
+      return reply.code(502).send({ error: 'Could not generate this document right now. Please try again shortly.' });
     }
   });
 
