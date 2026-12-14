@@ -239,7 +239,8 @@ module.exports = async function (fastify) {
           "Exchange only (no refund): After plan completion and delivery, DGRP orders are eligible for exchange only; money-back refunds do not apply.",
           "No interest and no processing fee.",
           "The Lock & Key plan is linked to the selected jewelry product and cannot be modified or transferred unless expressly permitted by Lucira.",
-          "Your jewelry and complimentary Silver Diamond Pendant are dispatched or handed over only after the full amount is paid."
+          "Your jewelry and complimentary Silver Diamond Pendant are dispatched or handed over only after the full amount is paid.",
+          "The brand reserves the right to change or cancel any order at any stage due to unforeseen circumstances, including natural calamities, COVID-19 or similar pandemic-related events, or other exceptional situations beyond its control."
         ]
       };
 
