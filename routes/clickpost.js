@@ -98,7 +98,6 @@ async function routes(fastify, options) {
       if (db) {
         const queryCriteria = [
           { orderNumber: cleanId },
-          { orderNumber: `#${cleanId}` },
           { orderNumber: baseNumber },
           { orderNumber: `${baseNumber}RVP` },
           { documentNo: orderId },
@@ -106,9 +105,7 @@ async function routes(fastify, options) {
           { documentNo: `#${cleanId}` },
           { documentNo: `#${baseNumber}` },
           { reference_number: `${baseNumber}RVP` },
-          { reference_number: cleanId },
-          { shopifyOrderId: cleanId },
-          { shopify_order_id: cleanId }
+          { reference_number: cleanId }
         ];
 
         if (shopifyOrderNumber) {
@@ -124,27 +121,18 @@ async function routes(fastify, options) {
         if (shopifyOrderId) {
           queryCriteria.push(
             { orderId: shopifyOrderId },
-            { shopifyOrderId: shopifyOrderId },
-            { shopify_order_id: shopifyOrderId }
+            { shopifyOrderId: shopifyOrderId }
           );
         }
         if (digitsOnly && digitsOnly !== cleanId) {
-          queryCriteria.push(
-            { orderNumber: digitsOnly },
-            { shopifyOrderId: digitsOnly },
-            { shopify_order_id: digitsOnly }
-          );
-        }
-        if (digitsOnly && !isNaN(Number(digitsOnly))) {
-          queryCriteria.push({ orderId: Number(digitsOnly) });
+          queryCriteria.push({ orderNumber: digitsOnly });
         }
         if (queryWaybill || waybill) {
           const wbToQuery = queryWaybill || waybill;
           queryCriteria.push(
             { clickpost_waybill: wbToQuery },
             { reverse_waybill: wbToQuery },
-            { waybill: wbToQuery },
-            { awb: wbToQuery }
+            { waybill: wbToQuery }
           );
         }
 
@@ -283,8 +271,6 @@ async function routes(fastify, options) {
                 trackingUrl = resultObj.tracking_url || resultObj.additional.tracking_url;
               }
             }
-          } else {
-            console.warn(`[Clickpost] API returned non-success for waybill ${waybill}:`, cpData?.meta?.message || cpData);
           }
         } catch (fetchErr) {
           console.warn('[Clickpost] Error fetching live tracking from Clickpost API:', fetchErr.message);
@@ -369,7 +355,6 @@ async function routes(fastify, options) {
                   status: liveStatusVal,
                   reason_status_description: liveDescVal
                 } : {}),
-                ...(trackingResult?.scans?.length > 0 ? { clickpost_scans: trackingResult.scans } : {}),
                 clickpost_tracking_url: finalClickpostUrl,
                 updatedAt: new Date()
               }
@@ -419,22 +404,15 @@ async function routes(fastify, options) {
         const baseOrderNumber = cleanOrderId.replace(/rvp$/i, '');
 
         const query = [
+          { orderNumber: cleanOrderId },
+          { orderNumber: baseOrderNumber },
+          { documentNo: cleanOrderId },
+          { documentNo: `#${cleanOrderId}` },
+          { documentNo: `#${baseOrderNumber}` },
           { waybill: String(waybill) },
           { clickpost_waybill: String(waybill) },
-          { reverse_waybill: String(waybill) },
-          { awb: String(waybill) }
+          { reverse_waybill: String(waybill) }
         ];
-        if (cleanOrderId) {
-          query.push(
-            { orderNumber: cleanOrderId },
-            { orderNumber: `#${cleanOrderId}` },
-            { orderNumber: baseOrderNumber },
-            { documentNo: cleanOrderId },
-            { documentNo: `#${cleanOrderId}` },
-            { documentNo: `#${baseOrderNumber}` },
-            { shopifyOrderId: cleanOrderId }
-          );
-        }
 
         const existingRecord = await db.collection('order_statuses').findOne({ $or: query });
 
@@ -472,6 +450,7 @@ async function routes(fastify, options) {
           { upsert: true }
         );
         console.log(`[Clickpost Webhook] Updated tracking for waybill ${waybill} (${isRvp ? 'Reverse RVP' : 'Forward'})`);
+        console.log(`[Clickpost Webhook] Updated tracking for waybill ${waybill}`);
 
         // Forward to GCP WebEngage Order Status Webhook Cloud Function
         const expectedDateRaw =
@@ -665,3 +644,4 @@ async function routes(fastify, options) {
 }
 
 module.exports = routes;
+

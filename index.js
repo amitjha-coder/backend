@@ -1,7 +1,13 @@
+const fs = require('fs');
 const path = require('path');
-const dns = require('dns');
-dns.setDefaultResultOrder('ipv4first');
-require('dotenv').config({ path: path.join(__dirname, '.env') });
+
+// Load environment variables (.env first, then .env.local overrides if present)
+if (fs.existsSync(path.join(__dirname, '.env'))) {
+  require('dotenv').config({ path: path.join(__dirname, '.env') });
+}
+if (fs.existsSync(path.join(__dirname, '.env.local'))) {
+  require('dotenv').config({ path: path.join(__dirname, '.env.local'), override: true });
+}
 
 const { clearAllCache } = require('./lib/cache');
 const { warmStoreProductIds, warmCollectionIdOrders } = require('./lib/storeAvailability');
@@ -15,10 +21,23 @@ const { startDgrpReminderScheduler } = require('./lib/dgrpReminderScheduler');
 const { getSkuIndex, attachSkuIndexStore, ensureSkuIndexIndexes, skuIndexStatus } = require('./lib/skuIndex');
 const { governorStats } = require('./lib/shopify');
 
+const isDev = process.env.NODE_ENV !== 'production';
+
 const fastify = require('fastify')({
-  ignoreTrailingSlash: true,
-  pluginTimeout: 45000,
-  logger: true,
+  routerOptions: {
+    ignoreTrailingSlash: true
+  },
+  pluginTimeout: 30000,
+  logger: isDev ? {
+    transport: {
+      target: 'pino-pretty',
+      options: {
+        colorize: true,
+        translateTime: 'HH:MM:ss Z',
+        ignore: 'pid,hostname'
+      }
+    }
+  } : true,
   bodyLimit: 10485760, // 10MB
   trustProxy: true
 });
@@ -45,8 +64,7 @@ fastify.register(require('@fastify/mongodb'), {
   // budget and startup died with ReplicaSetNoPrimary (all nodes "Unknown",
   // commonWireVersion 0) even though the cluster was healthy. 30s is the
   // MongoDB driver's own default and costs nothing when the network is fine.
-  serverSelectionTimeoutMS: Number(process.env.MONGO_SERVER_SELECTION_TIMEOUT_MS || 30000),
-  family: 4
+  serverSelectionTimeoutMS: Number(process.env.MONGO_SERVER_SELECTION_TIMEOUT_MS || 30000)
 });
 
 fastify.register(require('@fastify/multipart'), {
@@ -74,11 +92,23 @@ fastify.get('/health', async () => {
 });
 
 // ======================
-// Request Logger
+// Request Logger & Error Handler
 // ======================
 
 fastify.addHook('onRequest', async (request) => {
   console.log(`▶ [${process.pid}] ${request.method} ${request.url}`);
+});
+
+fastify.setErrorHandler((error, request, reply) => {
+  console.error(`\n❌ [${request.method}] ${request.url} - Error: ${error.message}`);
+  if (error.stack) {
+    console.error(error.stack);
+  }
+  const statusCode = error.statusCode && error.statusCode >= 400 && error.statusCode < 600 ? error.statusCode : 500;
+  reply.status(statusCode).send({
+    error: error.message || 'Internal Server Error',
+    statusCode
+  });
 });
 
 // ======================
