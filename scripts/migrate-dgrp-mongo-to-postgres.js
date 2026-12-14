@@ -13,6 +13,8 @@
  */
 
 const path = require('path');
+const dns = require('dns');
+dns.setDefaultResultOrder('ipv4first');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
 const { MongoClient } = require('mongodb');
@@ -30,7 +32,7 @@ async function main() {
 
   console.log(`[DGRP Migration] Starting (${DRY_RUN ? 'DRY RUN' : 'LIVE'})...`);
 
-  const mongo = new MongoClient(mongoUri, { serverSelectionTimeoutMS: 20000 });
+  const mongo = new MongoClient(mongoUri, { serverSelectionTimeoutMS: 20000, family: 4 });
   await mongo.connect();
   const mdb = mongo.db();
 

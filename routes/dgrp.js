@@ -134,7 +134,13 @@ module.exports = async function (fastify) {
   // Every /admin/* route in this plugin (stats, plans, status changes, reminder preview, and any
   // added later) needs a dashboard token for the admin or cro role (lib/adminAuth.js).
   // Customer-facing routes (/config, /create-advance-order, /installment/*, /preclose/* ...) are untouched.
+  //
+  // DGRP_ADMIN_OPEN=true skips that token check, so any signed-in dashboard user sees Lock & Key
+  // without a separate password, like the backend's other dashboard routes. Anyone who can reach
+  // the backend can then read customer plans and change their status: leave it unset where that matters.
   const requireDgrpAdmin = requireDashboardRole(['admin', 'cro']);
+  const adminOpen = process.env.DGRP_ADMIN_OPEN === 'true';
+  if (adminOpen) fastify.log.warn('[DGRP] DGRP_ADMIN_OPEN=true: /api/dgrp/admin/* answers without a dashboard token');
   const adminPrefix = `${fastify.prefix}/admin/`;
   // Customer routes need a signed-in website customer (lib/customerAuth.js); plans are then
   // only ever read or changed by their owner. /config stays public.
@@ -145,7 +151,7 @@ module.exports = async function (fastify) {
   ].map((p) => `${fastify.prefix}${p}`));
   fastify.addHook('onRequest', async (request, reply) => {
     const routeUrl = request.routeOptions?.url || '';
-    if (routeUrl.startsWith(adminPrefix)) return requireDgrpAdmin(request, reply);
+    if (routeUrl.startsWith(adminPrefix)) return adminOpen ? undefined : requireDgrpAdmin(request, reply);
     if (customerRoutes.has(routeUrl)) return requireCustomer(request, reply);
   });
 
