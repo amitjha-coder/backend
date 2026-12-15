@@ -11,6 +11,8 @@
  */
 
 const crypto = require('crypto');
+const dns = require('dns');
+const https = require('https');
 const { shopifyAdminFetch, shopifyAdminRestFetch } = require('../lib/shopify');
 const { sendDgrpEvent } = require('../lib/dgrpEvents');
 const { runDgrpReminders } = require('../lib/dgrpReminders');
@@ -198,6 +200,143 @@ module.exports = async function (fastify) {
     return crypto.timingSafeEqual(a, b);
   }
 
+  // Resilient HTTPS request to api.razorpay.com with IPv4 failover across Route53 IPs.
+  // Node's undici fetch waits 10s on a single dropped/blackholed IPv4 address and throws
+  // "fetch failed" (UND_ERR_CONNECT_TIMEOUT); failing over at 5s across resolved IPs
+  // avoids intermittent checkout failures while preserving SNI + TLS cert validation.
+  function razorpayRequestOnce({ ip, path, method = 'POST', headers = {}, body = null, connectTimeoutMs = 5000, responseTimeoutMs = 15000 }) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let connected = false;
+      let timer = null;
+      const finish = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        fn(val);
+      };
+
+      const req = https.request({
+        hostname: ip || 'api.razorpay.com',
+        port: 443,
+        path,
+        method,
+        servername: 'api.razorpay.com',
+        family: 4,
+        headers: {
+          Host: 'api.razorpay.com',
+          Connection: 'close',
+          ...headers,
+        },
+      }, (res) => {
+        let raw = '';
+        res.on('data', (chunk) => { raw += chunk; });
+        res.on('end', () => {
+          let json = null;
+          try { json = raw ? JSON.parse(raw) : {}; } catch { json = null; }
+          finish(resolve, {
+            status: res.statusCode || 0,
+            ok: res.statusCode >= 200 && res.statusCode < 300,
+            data: json,
+            raw,
+          });
+        });
+        res.on('error', (err) => finish(reject, Object.assign(err, { connected })));
+      });
+
+      timer = setTimeout(() => {
+        const err = new Error(`Razorpay connect timeout (${ip || 'api.razorpay.com'})`);
+        err.code = 'ETIMEDOUT';
+        err.connected = connected;
+        req.destroy(err);
+        finish(reject, err);
+      }, connectTimeoutMs);
+
+      req.on('socket', (socket) => {
+        socket.once('secureConnect', () => {
+          connected = true;
+          clearTimeout(timer);
+          timer = setTimeout(() => {
+            const err = new Error(`Razorpay response timeout (${ip || 'api.razorpay.com'})`);
+            err.code = 'ETIMEDOUT';
+            err.connected = true;
+            req.destroy(err);
+            finish(reject, err);
+          }, responseTimeoutMs);
+        });
+      });
+
+      req.on('error', (err) => finish(reject, Object.assign(err, { connected })));
+      if (body) req.write(body);
+      req.end();
+    });
+  }
+
+  // Creates a Razorpay order (amount in paise). Returns { ok: true, order } or { ok: false, error, networkError, cause }.
+  async function createRazorpayOrder(amountSubunits, receipt, notes) {
+    if (!keyId || !keySecret) {
+      return {
+        ok: false,
+        networkError: false,
+        error: { error: { description: 'Payment gateway credentials are not configured' } },
+      };
+    }
+
+    const payload = JSON.stringify({ amount: amountSubunits, currency: 'INR', receipt, notes });
+    const headers = {
+      Authorization: `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`,
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(payload),
+    };
+
+    let lastErr = null;
+    for (let pass = 0; pass < 2; pass++) {
+      let ips = [];
+      try {
+        ips = await dns.promises.resolve4('api.razorpay.com');
+      } catch {
+        ips = [];
+      }
+      const targets = ips.length ? ips : [null];
+
+      for (const ip of targets) {
+        try {
+          const res = await razorpayRequestOnce({
+            ip,
+            path: '/v1/orders',
+            method: 'POST',
+            headers,
+            body: payload,
+          });
+          if (res.ok && res.data?.id) {
+            return { ok: true, order: res.data };
+          }
+          // Retry transient 5xx from Razorpay; return 4xx errors immediately.
+          if (res.status >= 500) {
+            lastErr = new Error(`Razorpay HTTP ${res.status}`);
+            continue;
+          }
+          return {
+            ok: false,
+            networkError: false,
+            status: res.status,
+            error: res.data || { error: { description: `Payment gateway error (HTTP ${res.status})` } },
+          };
+        } catch (err) {
+          lastErr = err;
+          fastify.log.warn({ err, ip: ip || 'api.razorpay.com', pass }, '[DGRP] Razorpay order attempt failed; trying next endpoint');
+        }
+      }
+    }
+
+    return {
+      ok: false,
+      networkError: true,
+      cause: lastErr,
+      error: { error: { description: 'Unable to reach payment gateway right now. Please try again.' } },
+    };
+  }
+
   // Helper: current 24k gold rate for display (/config & /user-plans).
   // Uses Shopify shop metal rates (no Mongo dependency), falling back to Mongo rates if present.
   async function getCurrentGoldRate() {
@@ -296,7 +435,7 @@ module.exports = async function (fastify) {
       try {
         dgrpSettings = await dgrpDb.getDgrpSettings();
       } catch (dbErr) {
-        request.log.error('[DGRP] PostgreSQL error reading dgrp_settings:', dbErr.message);
+        request.log.error({ err: dbErr }, '[DGRP] PostgreSQL error reading dgrp_settings');
         return reply.code(503).send({ error: 'Could not start the payment right now. Please try again.' });
       }
       if (dgrpSettings && dgrpSettings.enabled === false) {
@@ -486,39 +625,27 @@ module.exports = async function (fastify) {
         request.log.error('Failed to create Shopify Draft Order in DGRP:', draftErr);
       }
 
-      // STEP 2: Create Razorpay Order
+      // STEP 2: Create Razorpay Order (with IPv4 failover & retry)
       const customerPhone = bookingCustomer.mobile;
-      const razorpayRes = await fetch('https://api.razorpay.com/v1/orders', {
-        method: 'POST',
-        headers: {
-          Authorization: `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          amount: amountInSubunits,
-          currency: 'INR',
-          receipt: receiptId,
-          notes: {
-            plan_type: 'DGRP_ADVANCE',
-            product_title: product?.title || 'Jewelry Piece',
-            tenure_months: String(tenure),
-            customer_mobile: customerPhone,
-            draft_id: draftOrder?.id || '',
-            draft_name: draftOrder?.name || '',
-          }
-        }),
+      const rz = await createRazorpayOrder(amountInSubunits, receiptId, {
+        plan_type: 'DGRP_ADVANCE',
+        product_title: product?.title || 'Jewelry Piece',
+        tenure_months: String(tenure),
+        customer_mobile: customerPhone,
+        draft_id: draftOrder?.id || '',
+        draft_name: draftOrder?.name || '',
       });
 
-      if (!razorpayRes.ok) {
-        const errorData = await razorpayRes.json();
-        request.log.error('Razorpay Order Error:', errorData);
-        return reply.code(500).send({
-          error: 'Payment gateway error',
-          message: errorData?.error?.description || 'Failed to initialize payment'
+      if (!rz.ok) {
+        request.log.error({ err: rz.cause, razorpayError: rz.error }, '[DGRP] Razorpay advance order creation failed');
+        const msg = rz.error?.error?.description || 'Failed to initialize payment';
+        return reply.code(rz.networkError ? 503 : 500).send({
+          error: msg,
+          message: msg
         });
       }
 
-      const razorpayOrder = await razorpayRes.json();
+      const razorpayOrder = rz.order;
 
       // Save the pending order in PostgreSQL: verification uses ONLY this server record, so if it
       // cannot be saved the customer must not be sent to pay.
@@ -546,7 +673,7 @@ module.exports = async function (fastify) {
           created_at: new Date(),
         });
       } catch (dbErr) {
-        request.log.error('Could not store dgrp_pending_orders record in PostgreSQL:', dbErr.message);
+        request.log.error({ err: dbErr }, '[DGRP] Could not store dgrp_pending_orders record in PostgreSQL');
         return reply.code(503).send({ error: 'Could not start the payment right now. Please try again.' });
       }
 
@@ -1123,22 +1250,6 @@ module.exports = async function (fastify) {
   // 5. POST /api/dgrp/installment/create-order
   // Creates Razorpay Order for a specific Monthly Installment
   // ──────────────────────────────────────────────────────────────────────────
-  // Creates a Razorpay order (amount in paise). Returns { ok, order } or { ok: false, error }.
-  async function createRazorpayOrder(amountSubunits, receipt, notes) {
-    const res = await fetch('https://api.razorpay.com/v1/orders', {
-      method: 'POST',
-      headers: {
-        Authorization: `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ amount: amountSubunits, currency: 'INR', receipt, notes }),
-    });
-    if (!res.ok) {
-      const errorData = await res.json().catch(() => ({}));
-      return { ok: false, error: errorData };
-    }
-    return { ok: true, order: await res.json() };
-  }
 
   // Best effort: record an installment / pre-close payment on the plan's Shopify order so its
   // financial status follows the plan. Failures are noted on the plan, never block the customer.
@@ -1230,7 +1341,13 @@ module.exports = async function (fastify) {
         installment_label: ins.label,
         is_defaulter: String(quote.isDefaulter),
       });
-      if (!rz.ok) return reply.code(500).send({ error: 'Failed to create payment order', details: rz.error });
+      if (!rz.ok) {
+        request.log.error({ err: rz.cause, razorpayError: rz.error }, '[DGRP] Razorpay installment order creation failed');
+        return reply.code(rz.networkError ? 503 : 500).send({
+          error: rz.error?.error?.description || 'Failed to create payment order',
+          details: rz.error,
+        });
+      }
 
       // Bind this payment order to the plan, installment and amount (checked on verify).
       await dgrpDb.insertPaymentOrder({
@@ -1448,7 +1565,13 @@ module.exports = async function (fastify) {
         is_defaulter: String(q.isDefaulter),
         default_rate_surcharge: String(q.defaultRateSurcharge),
       });
-      if (!rz.ok) return reply.code(500).send({ error: 'Failed to create preclose order', details: rz.error });
+      if (!rz.ok) {
+        request.log.error({ err: rz.cause, razorpayError: rz.error }, '[DGRP] Razorpay preclose order creation failed');
+        return reply.code(rz.networkError ? 503 : 500).send({
+          error: rz.error?.error?.description || 'Failed to create preclose order',
+          details: rz.error,
+        });
+      }
 
       // Bind the order to this plan, amount, savings and the balance it was quoted against.
       await dgrpDb.insertPaymentOrder({
