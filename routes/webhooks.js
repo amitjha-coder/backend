@@ -69,6 +69,48 @@ async function routes(fastify, options) {
     }
   });
 
+  // POST /api/webhooks/dgrp-zoho-deal
+  fastify.post('/dgrp-zoho-deal', async (request, reply) => {
+    try {
+      const webhookUrl = (
+        process.env.DGRP_ZOHO_DEAL_WEBHOOK_URL ||
+        'https://deal-creation-zoho-385594025448.asia-south1.run.app'
+      ).trim();
+
+      const headers = { 'Content-Type': 'application/json' };
+      if (process.env.DGRP_ZOHO_DEAL_SECRET) {
+        headers['X-Webhook-Secret'] = process.env.DGRP_ZOHO_DEAL_SECRET;
+      }
+
+      const response = await fetch(webhookUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(request.body || {}),
+      });
+
+      // Full reply of the deal-creation-zoho service (it carries Zoho's own response).
+      const text = await response.text();
+      let data;
+      try {
+        data = JSON.parse(text);
+      } catch (_e) {
+        data = text;
+      }
+      const dealType = String(request.body?.deal_type || 'DGRP').toUpperCase();
+
+      if (!response.ok) {
+        console.error(`[DGRP Zoho Deal] ${dealType} failed, ${webhookUrl} responded ${response.status}:`, JSON.stringify(data));
+        return reply.code(response.status).send({ error: 'DGRP Zoho deal webhook failed', deal_type: dealType, details: data });
+      }
+
+      console.log(`[DGRP Zoho Deal] ${dealType} created:`, JSON.stringify(data));
+      return reply.code(200).send({ success: true, message: `${dealType} Zoho deal created`, deal_type: dealType, response: data });
+    } catch (error) {
+      console.error('[DGRP Zoho Deal Exception]:', error);
+      return reply.code(500).send({ error: 'Internal Server Error', details: error.message });
+    }
+  });
+
   // POST /api/webhooks/headless
   fastify.post('/headless', async (request, reply) => {
     try {
@@ -336,12 +378,21 @@ async function routes(fastify, options) {
       let resolvedOrderNumber = null;
       try {
         const cleanMobile = String(mobile || "").replace(/\D/g, '').slice(-10);
-        const wf = await db.collection('order_workflows').findOne({
-          $or: [
-            { documentNo: docNoStr },
-            ...(cleanMobile ? [{ 'customer.phone': { $regex: cleanMobile } }] : [])
-          ]
-        });
+        let wf = await db.collection('order_workflows').findOne({ documentNo: docNoStr });
+        if (!wf && cleanMobile) {
+          // Only fall back to phone matching for an unlinked workflow so another order's status never overwrites an existing one
+          wf = await db.collection('order_workflows').findOne(
+            {
+              'customer.phone': { $regex: cleanMobile },
+              $or: [
+                { documentNo: { $exists: false } },
+                { documentNo: null },
+                { documentNo: '' }
+              ]
+            },
+            { sort: { createdAt: -1 } }
+          );
+        }
         if (wf && wf.orderNumber) {
           resolvedOrderNumber = String(wf.orderNumber).replace(/^[#\s]+/, '').trim();
           if (!wf.documentNo || wf.documentNo !== docNoStr) {

@@ -16,6 +16,11 @@ const { getCustomerCredits, renderCreditPdf } = require('../lib/ornaverseCredits
 // Checks the ERP's ORIGINAL text (reason_status_description) first, because
 // older order_statuses rows had "Ready to Invoice" collapsed into status
 // "Dispatch" by the order-status webhook.
+function isCancelledStatusText(val) {
+  const k = String(val || '').trim().toLowerCase();
+  return k === 'cancelled' || k === 'canceled' || k === 'order cancelled' || k === 'order canceled';
+}
+
 function mapErpInvoiceDispatchStage(customStatus) {
   const norm = (v) => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
   const original = norm(customStatus?.reason_status_description || customStatus?.originalStatus);
@@ -752,7 +757,7 @@ async function routes(fastify, options) {
               finalStatus = 'Processing';
             } else if (invoiceDispatchStage) {
               finalStatus = invoiceDispatchStage;
-            } else if (customStatusText) {
+            } else if (customStatusText && !isCancelledStatusText(customStatusText)) {
               finalStatus = customStatusText;
             }
 
@@ -995,7 +1000,9 @@ async function routes(fastify, options) {
           if (isCancelled) {
             finalStatus = 'Cancelled';
           } else if (isReverse) {
-            finalStatus = customStatusText || 'Return In Transit';
+            finalStatus = (customStatusText && !isCancelledStatusText(customStatusText))
+              ? customStatusText
+              : 'Return In Transit';
           } else if (
             customStatus?.clickpost_status_bucket === 6 ||
             customStatus?.status === 'Delivered' ||
@@ -1012,7 +1019,7 @@ async function routes(fastify, options) {
             finalStatus = 'Processing';
           } else if (invoiceDispatchStage) {
             finalStatus = invoiceDispatchStage;
-          } else if (customStatusText) {
+          } else if (customStatusText && !isCancelledStatusText(customStatusText)) {
             finalStatus = customStatusText;
           }
 
@@ -1626,7 +1633,7 @@ async function routes(fastify, options) {
         createdAt: r.createdAt,
       }));
 
-      // DGRP Rule #7: Delivered Lock & Key orders are eligible for exchange only; money-back refunds do not apply.
+      // DGRP Rule #7: Delivered DGRP orders are eligible for exchange only; money-back refunds do not apply.
       let isDgrp = returnsLib.isDgrpOrderContext(order);
       if (!isDgrp && dgrpDb.getPool()) {
         const numericId = returnsLib.toNumericId(order.id);
@@ -1716,7 +1723,7 @@ async function routes(fastify, options) {
       if (isDgrp) {
         return reply.code(422).send({
           error: 'DGRP_EXCHANGE_ONLY',
-          message: 'Double Gold Rate Protection (Lock & Key) orders are eligible for exchange only; money-back refunds do not apply.',
+          message: 'Double Gold Rate Protection (DGRP) orders are eligible for exchange only; money-back refunds do not apply.',
         });
       }
       const win = returnsLib.returnWindow(order);

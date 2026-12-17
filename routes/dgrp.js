@@ -1,5 +1,5 @@
 /**
- * DGRP (Daily Gold Rate Protection / "Lock & Key") Routes (Fastify)
+ * DGRP (Double Gold Rate Protection) Routes (Fastify)
  *
  * Implements:
  * 1. Product-specific gold price lock (10% advance).
@@ -33,7 +33,7 @@ const {
 // Razorpay receipts must be unique per attempt and at most 40 characters.
 const uniqueReceipt = (prefix) => `${prefix}_${Date.now().toString(36)}`.slice(-40);
 
-// PRD v2.0 BR-3: Lock & Key needs a product value of at least this much (product page uses the same).
+// PRD v2.0 BR-3: DGRP needs a product value of at least this much (product page uses the same).
 const DGRP_MIN_PRICE = 20000;
 
 // A checkout's locked rate / pre-close quote is only honoured for this long, so nobody can hold a
@@ -137,7 +137,7 @@ module.exports = async function (fastify) {
   // added later) needs a dashboard token for the admin or cro role (lib/adminAuth.js).
   // Customer-facing routes (/config, /create-advance-order, /installment/*, /preclose/* ...) are untouched.
   //
-  // DGRP_ADMIN_OPEN=true skips that token check, so any signed-in dashboard user sees Lock & Key
+  // DGRP_ADMIN_OPEN=true skips that token check, so any signed-in dashboard user sees DGRP
   // without a separate password, like the backend's other dashboard routes. Anyone who can reach
   // the backend can then read customer plans and change their status: leave it unset where that matters.
   const requireDgrpAdmin = requireDashboardRole(['admin', 'cro']);
@@ -388,7 +388,7 @@ module.exports = async function (fastify) {
           "Cancellation: Free cancellation within 48 hours of booking. After 48 hours, 10% of the order value is deducted as a cancellation fee and the remaining paid amount will be refunded.",
           "Exchange only (no refund): After plan completion and delivery, DGRP orders are eligible for exchange only; money-back refunds do not apply.",
           "No interest and no processing fee.",
-          "The Lock & Key plan is linked to the selected jewelry product and cannot be modified or transferred unless expressly permitted by Lucira.",
+          "The DGRP plan is linked to the selected jewelry product and cannot be modified or transferred unless expressly permitted by Lucira.",
           "Your jewelry and complimentary Silver Diamond Pendant are dispatched or handed over only after the full amount is paid.",
           "The brand reserves the right to change or cancel any order at any stage due to unforeseen circumstances, including natural calamities, COVID-19 or similar pandemic-related events, or other exceptional situations beyond its control."
         ]
@@ -439,7 +439,7 @@ module.exports = async function (fastify) {
         return reply.code(503).send({ error: 'Could not start the payment right now. Please try again.' });
       }
       if (dgrpSettings && dgrpSettings.enabled === false) {
-        return reply.code(503).send({ error: 'Lock & Key is currently unavailable. Please try again later.' });
+        return reply.code(503).send({ error: 'DGRP is currently unavailable. Please try again later.' });
       }
 
       // Money comes from the server, never the browser: price, gold weight, locked rate and
@@ -458,7 +458,7 @@ module.exports = async function (fastify) {
       const price = Math.round(Number(product_price));
       // PRD v2.0 BR-3: minimum ticket. The product page hides the offer below this too.
       if (price < DGRP_MIN_PRICE) {
-        return reply.code(400).send({ error: `Lock & Key is available on jewelry of ₹${DGRP_MIN_PRICE.toLocaleString('en-IN')} or more` });
+        return reply.code(400).send({ error: `DGRP is available on jewelry of ₹${DGRP_MIN_PRICE.toLocaleString('en-IN')} or more` });
       }
 
       // Tenure: 6 months for gold & diamond, 3 months for plain gold (from the server's breakup).
@@ -502,8 +502,14 @@ module.exports = async function (fastify) {
       const receiptId = `dgrp_adv_${Date.now().toString(36)}`;
 
       // STEP 1: Create Shopify Draft Order with full line item properties & DGRP details
+      // Shipping date is 20 days after the final installment due date (DD/MM/YYYY in IST).
+      const lastInstallmentDate = addMonthsIST(new Date(), tenure);
+      const dgrpShipIst = new Date(lastInstallmentDate.getTime() + 20 * 24 * 60 * 60 * 1000 + IST_OFFSET_MS);
+      const dgrpShippingDate = `${String(dgrpShipIst.getUTCDate()).padStart(2, "0")}/${String(dgrpShipIst.getUTCMonth() + 1).padStart(2, "0")}/${dgrpShipIst.getUTCFullYear()}`;
+
       const lineItemCustomAttributes = [
-        { key: "_Shipping Date", value: String(product?.shippingDate || "") },
+        { key: "Order Status", value: "DGRP" },
+        { key: "_Shipping Date", value: dgrpShippingDate },
         { key: "_Gold Price Per Gram", value: String(effectiveGoldRate) },
         { key: "_Gold Weight", value: String(verifiedProduct.goldWeight) },
         { key: "_Gold Price", value: String(verifiedProduct.goldPrice || "") },
@@ -538,11 +544,11 @@ module.exports = async function (fastify) {
 
       // Free Silver Diamond Pendant allocated with DGRP
       const freeGiftLineItem = {
-        title: "Free Silver Diamond Pendant (Lock & Key)",
+        title: "Free Silver Diamond Pendant (DGRP)",
         quantity: 1,
         originalUnitPrice: "0.00",
         appliedDiscount: {
-          title: "Free Silver Diamond Pendant (Lock & Key)",
+          title: "Free Silver Diamond Pendant (DGRP)",
           value: 100,
           valueType: "PERCENTAGE",
         },
@@ -555,7 +561,7 @@ module.exports = async function (fastify) {
       const mailingAddress = buildDgrpMailingAddress(shipping_address);
       const billingMailingAddress = billing_address ? buildDgrpMailingAddress(billing_address) : mailingAddress;
 
-      const dgrpTags = ["Razorpay", "DGRP", "Lock & Key", "10% Advance"];
+      const dgrpTags = ["Razorpay", "DGRP", "10% Advance"];
       if (shipping_address?.delivery_method === "pickup") {
         dgrpTags.push("Store Pickup");
       }
@@ -580,7 +586,7 @@ module.exports = async function (fastify) {
         billingAddress: billingMailingAddress,
         customAttributes: dgrpCustomAttributes,
         tags: dgrpTags,
-        note: `Order created via Lock & Key (DGRP).\n10% Advance: ₹${Number(advanceAmount).toLocaleString("en-IN")}.\nRemaining Balance: ₹${Number(remainingBalance).toLocaleString("en-IN")} across ${tenure} monthly installments (${installmentSummary}).\nLocked ${verifiedProduct.karat || "gold"} Rate: ₹${Number(effectiveGoldRate).toLocaleString("en-IN")}/gm (gold weight ${verifiedProduct.goldWeight} g).`
+        note: `Order created via DGRP.\n10% Advance: ₹${Number(advanceAmount).toLocaleString("en-IN")}.\nRemaining Balance: ₹${Number(remainingBalance).toLocaleString("en-IN")} across ${tenure} monthly installments (${installmentSummary}).\nLocked ${verifiedProduct.karat || "gold"} Rate: ₹${Number(effectiveGoldRate).toLocaleString("en-IN")}/gm (gold weight ${verifiedProduct.goldWeight} g).`
       };
 
       // Identity comes from the signed-in customer's token, not the request body.
@@ -742,7 +748,7 @@ module.exports = async function (fastify) {
           plan_code: existingPlan.plan_code,
           shopify_order_id: existingPlan.shopify_order_id || null,
           shopify_order_name: existingPlan.shopify_order_name || null,
-          message: 'Lock & Key plan successfully enrolled!',
+          message: 'DGRP plan successfully enrolled!',
         };
       }
       // An expired checkout is not honoured (no holding a locked rate open); the captured payment
@@ -1039,7 +1045,7 @@ module.exports = async function (fastify) {
           plan_code: savedPlan.plan_code,
           shopify_order_id: savedPlan.shopify_order_id || null,
           shopify_order_name: savedPlan.shopify_order_name || null,
-          message: 'Lock & Key plan successfully enrolled!',
+          message: 'DGRP plan successfully enrolled!',
         };
       }
 
@@ -1055,7 +1061,7 @@ module.exports = async function (fastify) {
         plan_code: savedPlan.plan_code,
         shopify_order_id: shopifyOrder?.id || null,
         shopify_order_name: shopifyOrder?.name || null,
-        message: 'Lock & Key plan successfully enrolled!'
+        message: 'DGRP plan successfully enrolled!'
       };
       } catch (workErr) {
         await releaseClaim(workErr);

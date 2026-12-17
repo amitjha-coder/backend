@@ -272,7 +272,7 @@ const start = async () => {
     await startDiamondShapeScheduler(fastify);
     await startGemstoneScheduler(fastify);
     await startOccasionCouponScheduler(fastify);
-    // Lock & Key reminders to WebEngage, daily 09:00 IST (off unless DGRP_REMINDERS_ENABLED=true)
+    // DGRP reminders to WebEngage, daily 09:00 IST (off unless DGRP_REMINDERS_ENABLED=true)
     await startDgrpReminderScheduler(fastify);
 
   } catch (err) {
