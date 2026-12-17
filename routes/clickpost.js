@@ -303,6 +303,7 @@ async function routes(fastify, options) {
           const liveBucket = latestStatusObj?.clickpost_status_bucket;
           const liveDesc = String(latestStatusObj?.clickpost_status_description || latestStatusObj?.status || '');
           const isLiveDelivered = liveBucket === 6 || (liveDesc.toLowerCase().includes('deliver') && !liveDesc.toLowerCase().includes('outfordelivery'));
+          const isLiveCancelled = liveBucket === 8 || /\bcancell?ed\b/i.test(liveDesc) || /\bcancell?ed\b/i.test(String(latestStatusObj?.status || ''));
           const liveStatusVal = isLiveDelivered
             ? 'Delivered'
             : (liveBucket === 4 || liveDesc.toLowerCase().includes('outfordelivery')
@@ -352,8 +353,11 @@ async function routes(fastify, options) {
                   clickpost_latest_status: latestStatusObj,
                   clickpost_status_bucket: liveBucket,
                   clickpost_status_description: liveDesc,
-                  status: liveStatusVal,
-                  reason_status_description: liveDescVal
+                  // Never let a cancelled courier AWB/shipment mark the Shopify order as Cancelled
+                  ...(!isLiveCancelled ? {
+                    status: liveStatusVal,
+                    reason_status_description: liveDescVal
+                  } : {})
                 } : {}),
                 clickpost_tracking_url: finalClickpostUrl,
                 updatedAt: new Date()
@@ -424,6 +428,7 @@ async function routes(fastify, options) {
         };
 
         const isDelivered = bucket === 6 || (String(desc).toLowerCase().includes('deliver') && !String(desc).toLowerCase().includes('outfordelivery'));
+        const isShipmentCancelled = bucket === 8 || /\bcancell?ed\b/i.test(String(desc || '')) || /\bcancell?ed\b/i.test(String(latestStatus?.status || ''));
         const statusVal = isDelivered ? 'Delivered' : (bucket === 4 ? 'OutForDelivery' : (bucket === 3 ? 'InTransit' : 'Dispatched'));
         const descVal = isDelivered ? (latestStatus?.remark || 'Shipment successfully delivered') : (desc || latestStatus?.remark || 'In Transit');
 
@@ -433,8 +438,10 @@ async function routes(fastify, options) {
           updateFields.reverse_courier_name = payload.courier_name || payload.carrier_name || 'Sequel Reverse';
           updateFields.reverse_courier_partner_id = payload.courier_partner_id || payload.cp_id || 165;
           updateFields.reference_number = cleanOrderId;
-          updateFields.status = desc || 'In Transit';
-        } else {
+          if (!isShipmentCancelled) {
+            updateFields.status = desc || 'In Transit';
+          }
+        } else if (!isShipmentCancelled) {
           updateFields.status = statusVal;
           updateFields.reason_status_description = descVal;
         }
