@@ -6,6 +6,19 @@
 
 const { shopifyAdminRestFetch } = require('../lib/shopify');
 const { resolveClickpostEventName, forwardOrderStatusEventToGcp } = require('../lib/clickpostEvents');
+const { markShopifyOrderDelivered } = require('../lib/shopifyFulfillment');
+
+// ClickPost status bucket 6 = Delivered. A description alone only counts when it
+// really says delivered — "Undelivered", "Delivery Failed", "Delivery Attempted"
+// and "Out For Delivery" all contain "deliver" but are NOT delivered.
+function isDeliveredScan(bucket, desc) {
+  if (Number(bucket) === 6) return true;
+  const s = String(desc || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (!s) return false;
+  if (/undeliver|notdeliver|deliveryfail|faileddeliver|deliveryattempt|attempteddeliver|outfordeliver|rto/.test(s)) return false;
+  return s === 'delivered' || s.startsWith('delivered') || s.startsWith('shipmentdelivered') || s.includes('successfullydelivered');
+}
+
 
 const CLICKPOST_USERNAME = process.env.CLICKPOST_USERNAME || '';
 const CLICKPOST_KEY = process.env.CLICKPOST_API_KEY || process.env.CLICKPOST_KEY || '';
@@ -389,7 +402,7 @@ async function routes(fastify, options) {
 
   // POST /api/clickpost/tracking-webhook
   // Listens to status updates pushed by ClickPost (both forward & reverse RVP)
-  fastify.post('/tracking-webhook', async (request, reply) => {
+  async function handleTrackingWebhook(request, reply) {
     reply.code(200).send({ success: true, message: 'Webhook acknowledged' });
     try {
       const payload = request.body || {};
@@ -427,8 +440,8 @@ async function routes(fastify, options) {
           updatedAt: new Date()
         };
 
-        const isDelivered = bucket === 6 || (String(desc).toLowerCase().includes('deliver') && !String(desc).toLowerCase().includes('outfordelivery'));
-        const isShipmentCancelled = bucket === 8 || /\bcancell?ed\b/i.test(String(desc || '')) || /\bcancell?ed\b/i.test(String(latestStatus?.status || ''));
+        const isDelivered = isDeliveredScan(bucket, desc);
+        const isShipmentCancelled = Number(bucket) === 8 || /\bcancell?ed\b/i.test(String(desc || '')) || /\bcancell?ed\b/i.test(String(latestStatus?.status || ''));
         const statusVal = isDelivered ? 'Delivered' : (bucket === 4 ? 'OutForDelivery' : (bucket === 3 ? 'InTransit' : 'Dispatched'));
         const descVal = isDelivered ? (latestStatus?.remark || 'Shipment successfully delivered') : (desc || latestStatus?.remark || 'In Transit');
 
@@ -457,7 +470,38 @@ async function routes(fastify, options) {
           { upsert: true }
         );
         console.log(`[Clickpost Webhook] Updated tracking for waybill ${waybill} (${isRvp ? 'Reverse RVP' : 'Forward'})`);
-        console.log(`[Clickpost Webhook] Updated tracking for waybill ${waybill}`);
+
+        // Forward shipment delivered → mark the Shopify order Fulfilled + Delivered (once).
+        if (isDelivered && !isRvp && !isShipmentCancelled && !existingRecord?.shopify_delivered_sync?.ok) {
+          const shopifyOrderNumber = [existingRecord?.orderNumber, baseOrderNumber, cleanOrderId]
+            .map((v) => String(v || '').replace(/^[#\s]+/, '').trim())
+            .find((v) => /^\d+$/.test(v));
+          markShopifyOrderDelivered({
+            orderNumber: shopifyOrderNumber,
+            waybill,
+            courierName: payload.courier_name || payload.carrier_name || existingRecord?.courier_name || '',
+            trackingUrl: existingRecord?.tracking_url || payload.tracking_url || buildClickPostTrackingUrl(waybill, payload.courier_partner_id || payload.cp_id || null),
+            deliveredAt: latestStatus?.timestamp || latestStatus?.created_at || payload.timestamp || null,
+          })
+            .then(async (result) => {
+              await db.collection('order_statuses').updateOne(
+                { $or: query },
+                { $set: { shopify_delivered_sync: { ...result, waybill: String(waybill), at: new Date() } } }
+              );
+              if (result.ok) {
+                console.log(`[Clickpost Webhook] Shopify order #${shopifyOrderNumber} marked Fulfilled + Delivered`);
+              } else {
+                console.warn(`[Clickpost Webhook] Shopify delivered sync skipped: ${result.skipped}`);
+              }
+            })
+            .catch(async (syncErr) => {
+              console.error(`[Clickpost Webhook] Shopify delivered sync failed for #${shopifyOrderNumber}:`, syncErr.message);
+              await db.collection('order_statuses').updateOne(
+                { $or: query },
+                { $set: { shopify_delivered_sync: { ok: false, error: syncErr.message, waybill: String(waybill), at: new Date() } } }
+              ).catch(() => {});
+            });
+        }
 
         // Forward to GCP WebEngage Order Status Webhook Cloud Function
         const expectedDateRaw =
@@ -503,12 +547,14 @@ async function routes(fastify, options) {
     } catch (err) {
       console.error('[Clickpost Webhook] Error processing webhook:', err);
     }
-  });
+  }
 
-  // Compatibility alias for the older master route name
-  fastify.post('/webhook', async (request, reply) => {
-    return fastify.routes ? fastify.routes['/tracking-webhook'] : null;
-  });
+  // POST /api/clickpost/tracking-webhook — ClickPost tracking updates
+  fastify.post('/tracking-webhook', handleTrackingWebhook);
+
+  // Compatibility alias for the older master route name (previously returned
+  // without processing anything).
+  fastify.post('/webhook', handleTrackingWebhook);
 
   // POST /api/clickpost/test-sync-order
   // Development & Testing helper:
