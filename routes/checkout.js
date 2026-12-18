@@ -361,7 +361,7 @@ async function recordPartialCodPayment({ orderId, amount, razorpayPaymentId, gat
               kind: "capture",
               amount: asMoney(paymentAmount),
               currency: "INR",
-              gateway: "manual",
+              gateway: paymentGatewayLabel(gatewayName),
               authorization: razorpayPaymentId || undefined,
               message: `Partial COD prepaid advance payment captured via ${gatewayName} (${razorpayPaymentId || ""})`,
             },
@@ -414,7 +414,7 @@ async function recordPartialCodPayment({ orderId, amount, razorpayPaymentId, gat
         amount: asMoney(paymentAmount),
         currencyCode: "INR",
       },
-      paymentMethodName: `${gatewayName} ${razorpayPaymentId || ""}`.trim(),
+      paymentMethodName: paymentGatewayLabel(gatewayName),
       processedAt: new Date().toISOString(),
     });
 
@@ -439,7 +439,7 @@ async function recordPartialCodPayment({ orderId, amount, razorpayPaymentId, gat
             status: "success",
             amount: asMoney(paymentAmount),
             currency: "INR",
-            gateway: gatewayName,
+            gateway: paymentGatewayLabel(gatewayName),
             authorization: razorpayPaymentId || undefined,
             source_name: "external",
             message: `Partial COD prepaid amount captured via ${gatewayName}`,
@@ -453,6 +453,115 @@ async function recordPartialCodPayment({ orderId, amount, razorpayPaymentId, gat
   }
 
   return null;
+}
+
+/**
+ * Name shown as the payment gateway on the Shopify order (instead of "manual"):
+ * PhonePe → "UPI", Razorpay → "Razorpay".
+ */
+function paymentGatewayLabel(gatewayName = "") {
+  const g = String(gatewayName || "").toLowerCase();
+  if (g.includes("phonepe") || g === "upi") return "UPI";
+  if (g.includes("razorpay")) return "Razorpay";
+  return gatewayName || "manual";
+}
+
+/**
+ * A fully prepaid order is completed from the draft with paymentPending: true and
+ * the payment is recorded here, so Shopify shows the real method ("UPI" /
+ * "Razorpay") rather than the draft-order default "manual".
+ * Falls back to orderMarkAsPaid so the order is always left Paid.
+ */
+async function recordPrepaidPayment({ orderId, gatewayName, paymentId }) {
+  const gid = String(orderId || "").startsWith("gid://") ? orderId : `gid://shopify/Order/${orderId}`;
+  const numericOrderId = getNumericShopifyId(gid);
+  const label = paymentGatewayLabel(gatewayName);
+
+  let outstanding = null;
+  try {
+    const data = await shopifyAdminFetch(`
+      query prepaidOutstanding($id: ID!) {
+        order(id: $id) {
+          displayFinancialStatus
+          totalOutstandingSet { shopMoney { amount currencyCode } }
+        }
+      }
+    `, { id: gid });
+    outstanding = Number(data?.order?.totalOutstandingSet?.shopMoney?.amount ?? NaN);
+    if (data?.order?.displayFinancialStatus === "PAID" || outstanding === 0) {
+      return { ok: true, method: "already_paid" };
+    }
+  } catch (e) {
+    console.error(`[Prepaid Payment] Could not read outstanding amount for ${gid}:`, e.message);
+  }
+
+  // 1. Manual payment named "UPI" / "Razorpay"
+  if (Number.isFinite(outstanding) && outstanding > 0) {
+    try {
+      const res = await shopifyAdminFetch(`
+        mutation prepaidManualPayment($id: ID!, $amount: MoneyInput, $paymentMethodName: String, $processedAt: DateTime) {
+          orderCreateManualPayment(id: $id, amount: $amount, paymentMethodName: $paymentMethodName, processedAt: $processedAt) {
+            order { id displayFinancialStatus }
+            userErrors { field message }
+          }
+        }
+      `, {
+        id: gid,
+        amount: { amount: asMoney(outstanding), currencyCode: "INR" },
+        paymentMethodName: label,
+        processedAt: new Date().toISOString(),
+      });
+      const payload = res?.orderCreateManualPayment;
+      if (payload?.order && !payload?.userErrors?.length) return { ok: true, method: "manual_payment", gateway: label };
+      console.error("[Prepaid Payment] orderCreateManualPayment userErrors:", payload?.userErrors);
+    } catch (e) {
+      console.error("[Prepaid Payment] orderCreateManualPayment failed:", e.message);
+    }
+
+    // 2. External sale transaction with the gateway name
+    try {
+      const { data } = await shopifyAdminRestFetch(
+        `orders/${numericOrderId}/transactions.json`,
+        {},
+        {
+          method: "POST",
+          body: {
+            transaction: {
+              kind: "sale",
+              status: "success",
+              amount: asMoney(outstanding),
+              currency: "INR",
+              gateway: label,
+              authorization: paymentId || undefined,
+              source_name: "external",
+              message: `Prepaid via ${label}${paymentId ? ` (${paymentId})` : ""}`,
+            },
+          },
+        }
+      );
+      if (data?.transaction) return { ok: true, method: "sale_transaction", gateway: label };
+    } catch (e) {
+      console.error("[Prepaid Payment] REST sale transaction failed:", e.message);
+    }
+  }
+
+  // 3. Last resort: mark as paid (gateway "manual", as before) so a paid order is never left pending
+  try {
+    const res = await shopifyAdminFetch(`
+      mutation prepaidMarkAsPaid($input: OrderMarkAsPaidInput!) {
+        orderMarkAsPaid(input: $input) {
+          order { id displayFinancialStatus }
+          userErrors { field message }
+        }
+      }
+    `, { input: { id: gid } });
+    const payload = res?.orderMarkAsPaid;
+    if (payload?.order && !payload?.userErrors?.length) return { ok: true, method: "mark_as_paid_fallback", gateway: "manual" };
+    console.error("[Prepaid Payment] orderMarkAsPaid userErrors:", payload?.userErrors);
+  } catch (e) {
+    console.error("[Prepaid Payment] orderMarkAsPaid failed:", e.message);
+  }
+  return { ok: false };
 }
 
 async function createPartialCodOrder({
@@ -577,7 +686,7 @@ async function createPartialCodOrder({
               status: "success",
               amount: asMoney(paymentMethod.prepaidAmount),
               currency: "INR",
-              gateway: gatewayName,
+              gateway: paymentGatewayLabel(gatewayName),
               authorization: razorpayPaymentId || razorpayOrderId,
             },
           ],
@@ -2303,7 +2412,9 @@ async function routes(fastify, options) {
             }
           }
         }
-      `, { id: draftId, paymentPending: paymentMethod.type === "partial_cod" });
+      // paymentPending: true for every order — the payment is recorded right after
+      // under its real name ("Razorpay") instead of Shopify's draft default "manual".
+      `, { id: draftId, paymentPending: true });
 
       const payload = shopifyData.draftOrderComplete;
 
@@ -2347,6 +2458,7 @@ async function routes(fastify, options) {
             orderId: order.id,
             amount: paymentMethod.prepaidAmount,
             razorpayPaymentId,
+            gatewayName: "Razorpay",
           });
 
           partialCodPaymentRecorded = Boolean(recordedPaymentOrder);
@@ -2354,6 +2466,13 @@ async function routes(fastify, options) {
         } catch (paymentRecordError) {
           console.error("Partial COD payment could not be recorded in Shopify:", paymentRecordError);
         }
+      } else {
+        const prepaidResult = await recordPrepaidPayment({
+          orderId: order.id,
+          gatewayName: "Razorpay",
+          paymentId: razorpayPaymentId,
+        });
+        console.log(`[Razorpay Complete] Payment recorded on ${order.name}:`, prepaidResult);
       }
 
       // STEP 3: Nector Point Redemption (Server-Side)
@@ -2776,11 +2895,21 @@ async function routes(fastify, options) {
                   }
                 }
               }
-            `, { id: draftId, paymentPending: false });
+            `, { id: draftId, paymentPending: true });
+            // ↑ payment is recorded right below as "UPI" instead of Shopify's draft default "manual".
 
             const payload = shopifyData?.draftOrderComplete;
             shopifyOrderId = payload?.draftOrder?.order?.id;
             shopifyOrderName = payload?.draftOrder?.order?.name;
+
+            if (shopifyOrderId) {
+              const prepaidResult = await recordPrepaidPayment({
+                orderId: shopifyOrderId,
+                gatewayName: "PhonePe",
+                paymentId: phonepeTransactionId,
+              });
+              console.log(`[PhonePe Verify] Payment recorded on ${shopifyOrderName}:`, prepaidResult);
+            }
 
             if (payload?.userErrors?.some(e => e.message.toLowerCase().includes("already completed") || e.message.toLowerCase().includes("not open"))) {
               console.log("[PhonePe Verify] Draft order already completed:", draftId);
