@@ -7,6 +7,8 @@
 
 # testing
 /coverage
+# local-only tests, not needed on the server
+/test
 
 # next.js
 /.next/
