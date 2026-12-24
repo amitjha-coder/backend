@@ -31,6 +31,24 @@ function formatMobile(raw) {
   return cleaned;
 }
 
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const PROFILE_TOKEN_TTL_MS = 15 * 60 * 1000;
+const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
+
+// Shopify's REST errors arrive as raw JSON text. Customers must never see that,
+// so turn the ones they can act on into plain words (null = nothing they can fix).
+function customerFacingShopifyError(message = '') {
+  const m = String(message).toLowerCase();
+  if (m.includes('"email"') && m.includes('taken')) {
+    return 'This email is already linked to another account. Please use a different email.';
+  }
+  if (m.includes('"email"')) return 'Please enter a valid email address.';
+  if (m.includes('phone') && m.includes('taken')) {
+    return 'This mobile number is already registered. Please log in instead.';
+  }
+  return null;
+}
+
 async function routes(fastify, options) {
   const db = fastify.mongo.db;
   const otpCollection = db.collection('otps');
@@ -201,9 +219,172 @@ async function routes(fastify, options) {
     return { success: true, message: 'OTP sent successfully' };
   });
 
+  // Turns on a Shopify account that is still disabled after its password was set
+  // and returns its access token (null when Shopify refuses, e.g. already active).
+  const activateAccount = async (customerId, password) => {
+    const link = await shopifyAdminFetch(
+      `mutation activationUrl($customerId: ID!) {
+        customerGenerateAccountActivationUrl(customerId: $customerId) {
+          accountActivationUrl
+          userErrors { field message }
+        }
+      }`,
+      { customerId }
+    );
+    const activationUrl = link?.customerGenerateAccountActivationUrl?.accountActivationUrl;
+    if (!activationUrl) return null;
+    const data = await shopifyStorefrontFetch(
+      `mutation activate($activationUrl: URL!, $password: String!) {
+        customerActivateByUrl(activationUrl: $activationUrl, password: $password) {
+          customerAccessToken { accessToken expiresAt }
+          customerUserErrors { code message }
+        }
+      }`,
+      { activationUrl, password }
+    );
+    return data?.customerActivateByUrl?.customerAccessToken?.accessToken || null;
+  };
+
+  // Logs in a customer whose phone was proved by OTP.
+  const completeLogin = async (customer, formatted, request) => {
+    const { sessionId, rewardSource } = request.body || {};
+    // Convert experiment log → custom.optiphoenix. Not awaited: it must
+    // never slow down or fail the login.
+    saveOptiPhoenix(customer.id, request.body?.conv_exp_log);
+
+    // Scratch-card popup: the code is only released here, after the OTP
+    // proved the phone. A customer with no stored prize (e.g. signed up at
+    // checkout) gets a fresh draw they can scratch.
+    let reward = null;
+    if (rewardSource === 'scratch_card') {
+      try {
+        const { prizes, windowDays } = await getRewardConfig(fastify.mongo.db);
+        const stored = findPrize(customer.metafield?.value, prizes);
+        if (stored) {
+          reward = toRewardPayload(stored, { createdAt: customer.createdAt, withCode: true, windowDays });
+        } else {
+          const prize = drawPrize(prizes);
+          await saveCustomerPrize(customer.id, prize);
+          reward = toRewardPayload(prize, { createdAt: null, withCode: true, fresh: true, windowDays });
+        }
+      } catch (err) {
+        console.error('[verify-otp] Scratch reward failed:', err.message);
+      }
+    }
+
+    const emailToUse = customer.email || `${formatted}@lucirajewelry.com`;
+    const numericCustomerId = customer.id.split('/').pop();
+
+    // 1. Look up existing password from MongoDB to prevent invalidating other active device sessions
+    let passwordToUse = (await customerCollection.findOne({ mobile: formatted }))?.password;
+    let storefrontToken = null;
+    let passwordUpdatedInShopify = false;
+
+    // Helper to generate a new password, update Shopify, and save to DB
+    const resetAndSavePassword = async () => {
+      const freshPassword = crypto.randomBytes(16).toString("hex");
+      await shopifyAdminRestFetch(`customers/${numericCustomerId}.json`, {}, {
+        method: "PUT",
+        body: JSON.stringify({
+          customer: {
+            id: numericCustomerId,
+            password: freshPassword,
+            password_confirmation: freshPassword
+          }
+        })
+      });
+      
+      await customerCollection.updateOne(
+        { mobile: formatted },
+        { $set: { password: freshPassword, updatedAt: new Date() } },
+        { upsert: true }
+      );
+      return freshPassword;
+    };
+
+    // 2. If no password exists in DB (legacy user), reset it once and save it
+    if (!passwordToUse) {
+      passwordToUse = await resetAndSavePassword();
+      passwordUpdatedInShopify = true;
+    }
+
+    // 3. Create Storefront Customer Access Token using the persistent password
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const tokenData = await shopifyStorefrontFetch(`
+          mutation customerAccessTokenCreate($input: CustomerAccessTokenCreateInput!) {
+            customerAccessTokenCreate(input: $input) {
+              customerAccessToken { accessToken expiresAt }
+              userErrors { field message }
+            }
+          }
+        `, {
+          input: {
+            email: emailToUse,
+            password: passwordToUse
+          }
+        });
+        
+        const userErrors = tokenData?.customerAccessTokenCreate?.userErrors || [];
+        
+        // 4. Fallback: If password was somehow out of sync (e.g. manual reset), fix it
+        if (userErrors.length > 0) {
+          const hasAuthError = userErrors.some(e => e.message.toLowerCase().includes("unidentified"));
+          if (hasAuthError && !passwordUpdatedInShopify) {
+            console.log(`[verify-otp] Password mismatch for ${formatted}, resetting and syncing...`);
+            passwordToUse = await resetAndSavePassword();
+            passwordUpdatedInShopify = true;
+            continue; // Retry with new synced password
+          }
+          console.error(`[verify-otp] Storefront token error:`, userErrors);
+          if (!hasAuthError) break;
+          // Right password but still refused: the account was never activated.
+          storefrontToken = await activateAccount(customer.id, passwordToUse);
+          if (storefrontToken) break;
+        }
+
+        if (tokenData?.customerAccessTokenCreate?.customerAccessToken?.accessToken) {
+          storefrontToken = tokenData.customerAccessTokenCreate.customerAccessToken.accessToken;
+          break;
+        }
+      } catch (err) {
+        console.error(`[verify-otp] Failed to create storefront token (Attempt ${attempt}):`, err.message);
+      }
+      
+      if (!storefrontToken && attempt < 3) {
+        await new Promise(res => setTimeout(res, 1500));
+      }
+    }
+
+    const finalToken = storefrontToken || ("simulated_token_" + crypto.randomBytes(16).toString('hex'));
+
+    const canonicalPhone = customer.phone || (formatted.startsWith('+') ? formatted : `+${formatted}`);
+    const userData = {
+      id: customer.id,
+      first_name: customer.firstName,
+      last_name: customer.lastName,
+      email: customer.email || emailToUse,
+      mobile: canonicalPhone
+    };
+
+    // TRACK LOGIN with sessionId
+    await trackUserEvent('LOGIN', userData, request, {
+      rewardSource: rewardSource || (reward?.label ? 'spin_wheel' : 'direct_login'),
+      sessionId,
+      reward: reward?.label || null
+    });
+
+    return {
+      status: 'LOGIN',
+      user: userData,
+      accessToken: finalToken,
+      ...(reward ? { reward } : {})
+    };
+  };
+
   // POST /api/auth/verify-otp
   fastify.post('/verify-otp', async (request, reply) => {
-    const { mobile, otp, sessionId, rewardSource } = request.body;
+    const { mobile, otp, canCompleteProfile } = request.body;
     if (!mobile || !otp) return reply.code(400).send({ error: 'Mobile and OTP required' });
 
     const formatted = formatMobile(mobile);
@@ -213,149 +394,113 @@ async function routes(fastify, options) {
       return reply.code(400).send({ error: 'Invalid or expired OTP' });
     }
 
-    // OTP verified, clear it
-    await otpCollection.deleteOne({ _id: record._id });
-
     // Check if customer exists in Shopify
     const query = `{ customers(first: 1, query: "phone:${formatted}") { edges { node { id firstName lastName email phone createdAt metafield(namespace: "custom", key: "win_prize_spin_the_sheel") { value } } } } }`;
     const data = await shopifyAdminFetch(query);
     const customer = data?.customers?.edges?.[0]?.node;
 
+    if (customer && !customer.email) {
+      // Accounts made at a store (OrnaVerse) can have a phone but no email, and
+      // Shopify refuses to set a password on those. The OTP proved the phone, so
+      // hand out a short-lived token that lets this customer add their email.
+      const missing = ['email', ...(customer.firstName ? [] : ['firstName'])];
+      const profileToken = crypto.randomBytes(32).toString('hex');
+      await otpCollection.updateOne(
+        { _id: record._id },
+        {
+          $unset: { otp: '' },
+          $set: {
+            profileTokenHash: sha256(profileToken),
+            profileCustomerId: customer.id,
+            profileExpiresAt: new Date(Date.now() + PROFILE_TOKEN_TTL_MS)
+          }
+        }
+      );
+      if (!canCompleteProfile) {
+        // A page opened before this step existed can't show the email form.
+        return reply.code(409).send({ error: 'Your account needs an email address. Please refresh the page and log in again.' });
+      }
+      return { status: 'PROFILE_REQUIRED', missing, firstName: customer.firstName || '', profileToken };
+    }
+
+    // OTP verified, clear it
+    await otpCollection.deleteOne({ _id: record._id });
+
     if (customer) {
-      // Convert experiment log → custom.optiphoenix. Not awaited: it must
-      // never slow down or fail the login.
-      saveOptiPhoenix(customer.id, request.body?.conv_exp_log);
-
-      // Scratch-card popup: the code is only released here, after the OTP
-      // proved the phone. A customer with no stored prize (e.g. signed up at
-      // checkout) gets a fresh draw they can scratch.
-      let reward = null;
-      if (rewardSource === 'scratch_card') {
-        try {
-          const { prizes, windowDays } = await getRewardConfig(fastify.mongo.db);
-          const stored = findPrize(customer.metafield?.value, prizes);
-          if (stored) {
-            reward = toRewardPayload(stored, { createdAt: customer.createdAt, withCode: true, windowDays });
-          } else {
-            const prize = drawPrize(prizes);
-            await saveCustomerPrize(customer.id, prize);
-            reward = toRewardPayload(prize, { createdAt: null, withCode: true, fresh: true, windowDays });
-          }
-        } catch (err) {
-          console.error('[verify-otp] Scratch reward failed:', err.message);
-        }
+      try {
+        return await completeLogin(customer, formatted, request);
+      } catch (err) {
+        console.error('[verify-otp] Login failed:', err.message);
+        return reply.code(502).send({ error: 'We could not log you in right now. Please request a new OTP and try again.' });
       }
-
-      const emailToUse = customer.email || `${formatted}@lucirajewelry.com`;
-      const numericCustomerId = customer.id.split('/').pop();
-
-      // 1. Look up existing password from MongoDB to prevent invalidating other active device sessions
-      let savedCustomer = await customerCollection.findOne({ mobile: formatted });
-      let passwordToUse = savedCustomer?.password;
-      let storefrontToken = null;
-      let passwordUpdatedInShopify = false;
-
-      // Helper to generate a new password, update Shopify, and save to DB
-      const resetAndSavePassword = async () => {
-        const newPassword = crypto.randomBytes(16).toString("hex");
-        await shopifyAdminRestFetch(`customers/${numericCustomerId}.json`, {}, {
-          method: "PUT",
-          body: JSON.stringify({
-            customer: {
-              id: numericCustomerId,
-              password: newPassword,
-              password_confirmation: newPassword
-            }
-          })
-        });
-        
-        await customerCollection.updateOne(
-          { mobile: formatted },
-          { $set: { password: newPassword, updatedAt: new Date() } },
-          { upsert: true }
-        );
-        return newPassword;
-      };
-
-      // 2. If no password exists in DB (legacy user), reset it once and save it
-      if (!passwordToUse) {
-        passwordToUse = await resetAndSavePassword();
-        passwordUpdatedInShopify = true;
-      }
-
-      // 3. Create Storefront Customer Access Token using the persistent password
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-          const tokenData = await shopifyStorefrontFetch(`
-            mutation customerAccessTokenCreate($input: CustomerAccessTokenCreateInput!) {
-              customerAccessTokenCreate(input: $input) {
-                customerAccessToken { accessToken expiresAt }
-                userErrors { field message }
-              }
-            }
-          `, {
-            input: {
-              email: emailToUse,
-              password: passwordToUse
-            }
-          });
-          
-          const userErrors = tokenData?.customerAccessTokenCreate?.userErrors || [];
-          
-          // 4. Fallback: If password was somehow out of sync (e.g. manual reset), fix it
-          if (userErrors.length > 0) {
-            const hasAuthError = userErrors.some(e => e.message.toLowerCase().includes("unidentified"));
-            if (hasAuthError && !passwordUpdatedInShopify) {
-              console.log(`[verify-otp] Password mismatch for ${formatted}, resetting and syncing...`);
-              passwordToUse = await resetAndSavePassword();
-              passwordUpdatedInShopify = true;
-              continue; // Retry with new synced password
-            }
-            console.error(`[verify-otp] Storefront token error:`, userErrors);
-            break;
-          }
-
-          if (tokenData?.customerAccessTokenCreate?.customerAccessToken?.accessToken) {
-            storefrontToken = tokenData.customerAccessTokenCreate.customerAccessToken.accessToken;
-            break;
-          }
-        } catch (err) {
-          console.error(`[verify-otp] Failed to create storefront token (Attempt ${attempt}):`, err.message);
-        }
-        
-        if (!storefrontToken && attempt < 3) {
-          await new Promise(res => setTimeout(res, 1500));
-        }
-      }
-
-      const finalToken = storefrontToken || ("simulated_token_" + crypto.randomBytes(16).toString('hex'));
-
-      const canonicalPhone = customer.phone || (formatted.startsWith('+') ? formatted : `+${formatted}`);
-      const userData = {
-        id: customer.id,
-        first_name: customer.firstName,
-        last_name: customer.lastName,
-        email: customer.email || emailToUse,
-        mobile: canonicalPhone
-      };
-
-      // TRACK LOGIN with sessionId
-      await trackUserEvent('LOGIN', userData, request, {
-        rewardSource: rewardSource || (reward?.label ? 'spin_wheel' : 'direct_login'),
-        sessionId,
-        reward: reward?.label || null
-      });
-
-      return {
-        status: 'LOGIN',
-        user: userData,
-        accessToken: finalToken,
-        ...(reward ? { reward } : {})
-      };
     }
 
     const canonicalFormatted = formatted.startsWith('+') ? formatted : `+${formatted}`;
     return { status: 'REGISTER_REQUIRED', mobile: canonicalFormatted };
+  });
+
+  // POST /api/auth/complete-profile
+  // Second half of a login that verify-otp answered with PROFILE_REQUIRED: saves
+  // the missing email on the customer's existing account, then logs them in.
+  fastify.post('/complete-profile', async (request, reply) => {
+    const { mobile, profileToken } = request.body || {};
+    const email = String(request.body?.email || '').trim().toLowerCase();
+    const firstName = String(request.body?.firstName || '').trim();
+    const lastName = String(request.body?.lastName || '').trim();
+    if (!mobile || !profileToken) return reply.code(400).send({ error: 'Please log in again.' });
+    if (!EMAIL_RE.test(email)) return reply.code(400).send({ error: 'Please enter a valid email address.' });
+
+    const formatted = formatMobile(mobile);
+    const record = await otpCollection.findOne({ mobile: formatted });
+    if (
+      !record?.profileTokenHash ||
+      record.profileTokenHash !== sha256(String(profileToken)) ||
+      !(record.profileExpiresAt > new Date())
+    ) {
+      return reply.code(400).send({ error: 'This took too long. Please request a new OTP and try again.' });
+    }
+
+    try {
+      const data = await shopifyAdminFetch(
+        `query customerForProfile($id: ID!) { customer(id: $id) { id firstName lastName email phone createdAt metafield(namespace: "custom", key: "win_prize_spin_the_sheel") { value } } }`,
+        { id: record.profileCustomerId }
+      );
+      const customer = data?.customer;
+      if (!customer) throw new Error(`Customer ${record.profileCustomerId} not found`);
+
+      // An email may have been added meanwhile (store team): never overwrite it.
+      if (!customer.email) {
+        const numericId = customer.id.split('/').pop();
+        const addName = !customer.firstName && firstName;
+        // Email only. completeLogin sets the password in its own request: sent
+        // together, Shopify saves both but leaves the account disabled.
+        await shopifyAdminRestFetch(`customers/${numericId}.json`, {}, {
+          method: 'PUT',
+          body: JSON.stringify({
+            customer: {
+              id: numericId,
+              email,
+              ...(addName ? { first_name: firstName, last_name: customer.lastName || lastName } : {})
+            }
+          })
+        });
+        customer.email = email;
+        if (addName) {
+          customer.firstName = firstName;
+          customer.lastName = customer.lastName || lastName;
+        }
+      }
+
+      const result = await completeLogin(customer, formatted, request);
+      await otpCollection.deleteOne({ _id: record._id });
+      return result;
+    } catch (err) {
+      console.error('[complete-profile] Failed:', err.message);
+      const friendly = customerFacingShopifyError(err.message);
+      return reply
+        .code(friendly ? 409 : 502)
+        .send({ error: friendly || 'We could not save your email right now. Please try again.' });
+    }
   });
 
   // POST /api/auth/register
@@ -517,7 +662,8 @@ async function routes(fastify, options) {
           : {})
       };
     } catch (e) {
-      return reply.code(500).send({ error: e.message });
+      console.error('[register] Failed:', e.message);
+      return reply.code(500).send({ error: customerFacingShopifyError(e.message) || 'We could not create your account right now. Please try again.' });
     }
   });
 
