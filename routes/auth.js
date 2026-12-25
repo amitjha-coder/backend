@@ -8,6 +8,7 @@ const { shopifyAdminFetch, shopifyStorefrontFetch, shopifyAdminRestFetch } = req
 const { getRewardConfig, drawPrize, findPrize, findCustomerReward, saveCustomerPrize, toRewardPayload } = require('../lib/signupRewards');
 const { saveOptiPhoenix } = require('../lib/optiphoenix');
 const { deviceFields } = require('../lib/device');
+const { saveVerifiedPhone, MAX_TRUSTED_ATTEMPTS } = require('../lib/verifiedPhones');
 
 function formatMobile(raw) {
   if (!raw) return "";
@@ -189,7 +190,7 @@ async function routes(fastify, options) {
 
     await otpCollection.updateOne(
       { mobile: formatted },
-      { $set: { otp, expiresAt, createdAt: new Date() } },
+      { $set: { otp, expiresAt, attempts: 0, createdAt: new Date() } },
       { upsert: true }
     );
 
@@ -246,8 +247,10 @@ async function routes(fastify, options) {
   };
 
   // Logs in a customer whose phone was proved by OTP.
-  const completeLogin = async (customer, formatted, request) => {
+  // `phoneTrusted`: the OTP was confirmed in a few tries (lib/verifiedPhones.js).
+  const completeLogin = async (customer, formatted, request, phoneTrusted) => {
     const { sessionId, rewardSource } = request.body || {};
+    if (phoneTrusted) await saveVerifiedPhone(db, customer.id, formatted);
     // Convert experiment log → custom.optiphoenix. Not awaited: it must
     // never slow down or fail the login.
     saveOptiPhoenix(customer.id, request.body?.conv_exp_log);
@@ -388,11 +391,15 @@ async function routes(fastify, options) {
     if (!mobile || !otp) return reply.code(400).send({ error: 'Mobile and OTP required' });
 
     const formatted = formatMobile(mobile);
+    // Counted before the OTP is read, so parallel guesses can't slip under the limit.
+    await otpCollection.updateOne({ mobile: formatted }, { $inc: { attempts: 1 } });
     const record = await otpCollection.findOne({ mobile: formatted });
 
     if (!record || record.otp !== otp || record.expiresAt < new Date()) {
       return reply.code(400).send({ error: 'Invalid or expired OTP' });
     }
+
+    const phoneTrusted = record.attempts <= MAX_TRUSTED_ATTEMPTS;
 
     // Check if customer exists in Shopify
     const query = `{ customers(first: 1, query: "phone:${formatted}") { edges { node { id firstName lastName email phone createdAt metafield(namespace: "custom", key: "win_prize_spin_the_sheel") { value } } } } }`;
@@ -412,6 +419,7 @@ async function routes(fastify, options) {
           $set: {
             profileTokenHash: sha256(profileToken),
             profileCustomerId: customer.id,
+            phoneTrusted,
             profileExpiresAt: new Date(Date.now() + PROFILE_TOKEN_TTL_MS)
           }
         }
@@ -428,7 +436,7 @@ async function routes(fastify, options) {
 
     if (customer) {
       try {
-        return await completeLogin(customer, formatted, request);
+        return await completeLogin(customer, formatted, request, phoneTrusted);
       } catch (err) {
         console.error('[verify-otp] Login failed:', err.message);
         return reply.code(502).send({ error: 'We could not log you in right now. Please request a new OTP and try again.' });
@@ -436,7 +444,15 @@ async function routes(fastify, options) {
     }
 
     const canonicalFormatted = formatted.startsWith('+') ? formatted : `+${formatted}`;
-    return { status: 'REGISTER_REQUIRED', mobile: canonicalFormatted };
+    if (!phoneTrusted) return { status: 'REGISTER_REQUIRED', mobile: canonicalFormatted };
+    // /register does not check an OTP itself. This token lets it know that the number was proved here.
+    const phoneToken = crypto.randomBytes(32).toString('hex');
+    await otpCollection.updateOne(
+      { mobile: formatted },
+      { $set: { phoneTokenHash: sha256(phoneToken), phoneTokenExpiresAt: new Date(Date.now() + PROFILE_TOKEN_TTL_MS) } },
+      { upsert: true }
+    );
+    return { status: 'REGISTER_REQUIRED', mobile: canonicalFormatted, phoneToken };
   });
 
   // POST /api/auth/complete-profile
@@ -491,7 +507,7 @@ async function routes(fastify, options) {
         }
       }
 
-      const result = await completeLogin(customer, formatted, request);
+      const result = await completeLogin(customer, formatted, request, record.phoneTrusted === true);
       await otpCollection.deleteOne({ _id: record._id });
       return result;
     } catch (err) {
@@ -505,7 +521,7 @@ async function routes(fastify, options) {
 
   // POST /api/auth/register
   fastify.post('/register', async (request, reply) => {
-    const { firstName, lastName, email, mobile, sessionId, tags, rewardSource } = request.body;
+    const { firstName, lastName, email, mobile, sessionId, tags, rewardSource, phoneToken } = request.body;
     let { wonPrize, prizeLabel } = request.body;
 
     // Scratch card: the prize is drawn here, never trusted from the browser,
@@ -575,6 +591,23 @@ async function routes(fastify, options) {
         { $set: { password: randomPassword, updatedAt: new Date() } },
         { upsert: true }
       );
+
+      // Only a number proved by OTP is remembered as verified. Best effort.
+      if (phoneToken) {
+        try {
+          const proof = await otpCollection.findOneAndDelete({
+            mobile: formattedMobile,
+            phoneTokenHash: sha256(String(phoneToken)),
+            phoneTokenExpiresAt: { $gt: new Date() }
+          });
+          // The driver returns the document itself, or { value } in older versions.
+          if (proof?.phoneTokenHash || proof?.value) {
+            await saveVerifiedPhone(db, `gid://shopify/Customer/${customer.id}`, formattedMobile);
+          }
+        } catch (err) {
+          console.error('[register] Phone proof failed:', err.message);
+        }
+      }
 
       // Save the spin-the-wheel prize on the customer metafield so it stays
       // readable from the Shopify admin / segments. Best-effort: a failure here
