@@ -12,6 +12,10 @@
 // Response: { identified_data: { email, phone, consent_data: { is_phone_consented,
 //             is_email_consented }, pincode, address }, code, message }
 
+const { requireCustomer } = require("../lib/customerAuth");
+const { getVerifiedPhone } = require("../lib/verifiedPhones");
+const { getNitroAddress, isConfigured } = require("../lib/nitroAddress");
+
 const NITRO_BASE = "https://t.makehook.ws/jsv1/contact-details";
 
 // Normalize any string to a valid 10-digit Indian mobile (or null).
@@ -22,6 +26,22 @@ function normalizeIndianMobile(value) {
 }
 
 async function routes(fastify, options) {
+  // GET /api/nitro/address
+  // Latest address Nitro holds for the signed-in customer, to prefill the shipping form.
+  // The number is never taken from the request or the Shopify profile (both can be someone
+  // else's): only the one this customer proved by OTP is looked up.
+  fastify.get("/address", { preHandler: requireCustomer }, async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    if (!isConfigured()) return { address: null };
+    try {
+      const mobile = await getVerifiedPhone(fastify.mongo.db, request.customer.id);
+      return { address: mobile ? await getNitroAddress(mobile) : null };
+    } catch (error) {
+      console.error("[Nitro address] Failed:", error.message);
+      return { address: null };
+    }
+  });
+
   // GET /api/nitro/contact-details?nitroId=...&parentId=...
   fastify.get("/contact-details", async (request, reply) => {
     const token = process.env.NITRO_TOKEN;
