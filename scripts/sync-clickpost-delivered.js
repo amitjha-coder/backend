@@ -154,7 +154,7 @@ function decide(order, rows, tracks) {
   const live = order.fulfillments.filter((f) => f.status === 'SUCCESS');
   const openLines = order.fulfillmentOrders.nodes
     .filter((fo) => OPEN.has(fo.status))
-    .flatMap((fo) => fo.lineItems.nodes.filter((l) => l.remainingQuantity > 0).map((l) => l.lineItem.title));
+    .flatMap((fo) => fo.lineItems.nodes.flatMap((l) => Array(l.remainingQuantity).fill(l.lineItem.title)));
   const openGoods = openLines.filter((t) => !isInsurance(t));
   const base = { shopify: order.displayFulfillmentStatus, shipment: live.map((f) => f.displayStatus).join(',') || 'none', openItems: openLines };
 
@@ -176,6 +176,7 @@ function decide(order, rows, tracks) {
   if (/REFUNDED|VOIDED/.test(order.displayFinancialStatus || '')) return review(`payment ${order.displayFinancialStatus}`);
   if (order.returnStatus && order.returnStatus !== 'NO_RETURN') return review(`return status ${order.returnStatus}`);
   if (rows.some((r) => r.is_rvp || r.isReverse || r.reverse_waybill)) return review('has a reverse pickup in our records');
+  if (rows.some((r) => /cancel/i.test(`${r.status} ${r.reason_status_description}`))) return review('marked cancelled in our records');
   if (deliveredTracks.length !== tracks.length) return review(`split shipment: ${states.join(', ')}`);
   if (!deliveredAt || new Date(deliveredAt) > new Date()) return review('no usable delivery time from ClickPost');
   if (live.length && openGoods.length) return review(`other items not shipped yet: ${openGoods.join('; ')}`);
@@ -262,12 +263,12 @@ async function main() {
       .filter((i) => (i.action === 'ready' || i.action === 'db_only') && (!ONLY || ONLY.includes(i.number)));
     const fresh = await evaluate(col, approved.map((i) => i.number));
     let ok = 0;
-    for (const item of fresh) {
+    await pool(fresh, 4, async (item) => {
       const was = approved.find((a) => a.number === item.number);
       // Apply only what was reviewed: same action and same parcel.
       if (item.action !== was.action || item.waybill !== was.waybill) {
         console.log(`SKIP #${item.number}: changed since preview (${was.action} -> ${item.action}: ${item.reason})`);
-        continue;
+        return;
       }
       try {
         await applyOne(col, item);
@@ -276,7 +277,7 @@ async function main() {
       } catch (err) {
         console.log(`FAIL #${item.number}: ${err.message}`);
       }
-    }
+    });
     console.log(`Applied ${ok} of ${approved.length}`);
   } finally {
     await client.close();

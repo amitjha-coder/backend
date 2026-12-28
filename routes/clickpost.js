@@ -24,6 +24,38 @@ const CLICKPOST_USERNAME = process.env.CLICKPOST_USERNAME || '';
 const CLICKPOST_KEY = process.env.CLICKPOST_API_KEY || process.env.CLICKPOST_KEY || '';
 const CLICKPOST_SECURITY_KEY = process.env.CLICKPOST_SECURITY_KEY || '';
 
+// Active ClickPost carrier partner IDs (Forward & Reverse)
+const REVERSE_CP_IDS = new Set([165, 28, 221, 172, 327, 713]);
+
+function getCarrierCpIds(courierName, isReverse = false) {
+  const c = String(courierName || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (!c) return isReverse ? [165] : [];
+  if (c.includes('sequel')) return isReverse ? [165, 29] : [29, 165];
+  if (c.includes('bluedart')) return isReverse ? [28, 5] : [5, 28];
+  if (c.includes('alservice') && c.includes('hld')) return isReverse ? [221, 704] : [704, 221];
+  if (c.includes('alservice')) return isReverse ? [221, 197] : [197, 221];
+  if (c.includes('bvc')) return isReverse ? [172, 146] : [146, 172];
+  if (c.includes('naplog')) return isReverse ? [327, 763] : [763, 327];
+  if (c.includes('radiant')) return isReverse ? [713, 566] : [566, 713];
+  return isReverse ? [165] : [];
+}
+
+function defaultCpIdForCourier(courierName, isReverse = false) {
+  const ids = getCarrierCpIds(courierName, isReverse);
+  return ids.length ? ids[0] : null;
+}
+
+function isPoisonedCachedCpId(cachedCpId, courierName, isReverse, hasLiveStatus) {
+  if (!cachedCpId || hasLiveStatus) return false;
+  const num = Number(cachedCpId);
+  if (!isReverse && REVERSE_CP_IDS.has(num)) return true;
+  const ids = getCarrierCpIds(courierName, isReverse);
+  if (!ids.length) return false;
+  // Valid forward IDs for this courier (e.g. AL Services allows 197 or 704)
+  const validSameDir = isReverse ? [ids[0]] : ids.filter((id) => !REVERSE_CP_IDS.has(id));
+  return validSameDir.length > 0 && !validSameDir.includes(num);
+}
+
 function extractCpIdFromUrl(url) {
   if (!url) return null;
   try {
@@ -168,15 +200,15 @@ async function routes(fastify, options) {
             isReverse = true;
           }
           waybill = waybill || customStatus.reverse_waybill || customStatus.clickpost_waybill || customStatus.waybill || customStatus.awb || customStatus.tracking_number || customStatus.tracking_no || customStatus.awbNo;
+          courierName = courierName || customStatus.reverse_courier_name || customStatus.courier_name || customStatus.courier || customStatus.carrier;
           const cachedCpId = customStatus.reverse_courier_partner_id || customStatus.clickpost_courier_partner_id || customStatus.courier_partner_id || customStatus.cp_id;
-          // Ignore legacy poisoned cp_id=165 (Sequel Reverse) on forward orders that have no live ClickPost status
-          const isPoisonedForwardCpId = !isReverse && Number(cachedCpId) === 165 && !customStatus.clickpost_latest_status;
-          if (!isPoisonedForwardCpId) {
+          // Ignore legacy poisoned cp_id (e.g. 165 on forward Sequel, or 29 stamped on Bluedart/AL Services/Radiant)
+          const poisoned = isPoisonedCachedCpId(cachedCpId, courierName, isReverse, Boolean(customStatus.clickpost_latest_status));
+          if (!poisoned) {
             cpId = cpId || cachedCpId;
           }
-          courierName = courierName || customStatus.reverse_courier_name || customStatus.courier_name || customStatus.courier || customStatus.carrier;
           const cachedUrl = customStatus.tracking_url || customStatus.clickpost_tracking_url;
-          if (!isPoisonedForwardCpId) {
+          if (!poisoned) {
             trackingUrl = trackingUrl || cachedUrl;
           }
         }
@@ -200,14 +232,16 @@ async function routes(fastify, options) {
         }
       }
 
-      // Prefer cp_id from Shopify tracking_url when cpId is missing or poisoned (165 on a forward shipment)
-      if (shopifyCpId && (!cpId || (!isReverse && Number(cpId) === 165))) {
+      const inferredCpId = defaultCpIdForCourier(courierName, isReverse);
+
+      // Prefer cp_id from Shopify tracking_url when cpId is missing or mismatched
+      if (shopifyCpId && (!cpId || isPoisonedCachedCpId(cpId, courierName, isReverse, Boolean(customStatus?.clickpost_latest_status)))) {
         cpId = shopifyCpId;
       }
 
-      // Default Sequel cp_id: 29 for forward Sequel, 165 ONLY for Sequel Reverse
-      if (!cpId && (isReverse || (courierName && courierName.toLowerCase().includes('sequel')))) {
-        cpId = isReverse ? 165 : 29;
+      // Default cp_id by courier (Sequel: 29, Sequel Reverse: 165, Bluedart: 5, AL Services: 197, Radiant: 566)
+      if (!cpId && inferredCpId) {
+        cpId = inferredCpId;
       }
 
       let trackingResult = null;
@@ -215,14 +249,17 @@ async function routes(fastify, options) {
       // Helper to query ClickPost by waybill with cp_id candidates (self-heals wrong cp_id)
       const fetchByWaybill = async (wb) => {
         const candidates = [];
-        if (shopifyCpId) candidates.push(Number(shopifyCpId));
-        if (cpId && !candidates.includes(Number(cpId))) candidates.push(Number(cpId));
-        if (courierName && courierName.toLowerCase().includes('sequel')) {
-          const primarySequel = isReverse ? 165 : 29;
-          const altSequel = isReverse ? 29 : 165;
-          if (!candidates.includes(primarySequel)) candidates.push(primarySequel);
-          if (!candidates.includes(altSequel)) candidates.push(altSequel);
-        }
+        const addCandidate = (id) => {
+          const n = Number(id);
+          if (n > 0 && !candidates.includes(n)) candidates.push(n);
+        };
+        if (shopifyCpId) addCandidate(shopifyCpId);
+        const carrierIds = getCarrierCpIds(courierName, isReverse);
+        // Try primary same-direction IDs first, then cached cpId, then opposite-direction fallback
+        const primaryDirIds = isReverse ? carrierIds.slice(0, 1) : carrierIds.filter((id) => !REVERSE_CP_IDS.has(id));
+        for (const id of primaryDirIds) addCandidate(id);
+        if (cpId) addCandidate(cpId);
+        for (const id of carrierIds) addCandidate(id);
         if (candidates.length === 0) candidates.push(null);
 
         for (const candidateCpId of candidates) {
@@ -315,8 +352,8 @@ async function routes(fastify, options) {
 
       // If waybill is known (e.g. from ClickPost reference lookup or KNOWN_ORDER_WAYBILLS), but trackingResult not yet fetched
       if (waybill && !trackingResult && CLICKPOST_USERNAME && CLICKPOST_KEY) {
-        if (!cpId && (isReverse || (courierName && courierName.toLowerCase().includes('sequel')))) {
-          cpId = isReverse ? 165 : 29;
+        if (!cpId) {
+          cpId = defaultCpIdForCourier(courierName, isReverse);
         }
         trackingResult = await fetchByWaybill(waybill);
       }
@@ -359,7 +396,9 @@ async function routes(fastify, options) {
             ? (latestStatusObj?.remark || 'Shipment successfully delivered')
             : (latestStatusObj?.remark || liveDesc || (isReverse ? 'In Transit' : 'Processing'));
 
-          const safeForwardCpId = (!isReverse && Number(cpId) === 165) ? 29 : (cpId || 29);
+          const safeForwardCpId = (!isReverse && REVERSE_CP_IDS.has(Number(cpId)))
+            ? defaultCpIdForCourier(courierName, false)
+            : (cpId || defaultCpIdForCourier(courierName, false) || null);
 
           const cacheFilter = {
             $or: [
@@ -391,9 +430,11 @@ async function routes(fastify, options) {
                 } : {
                   clickpost_waybill: waybill,
                   waybill: waybill,
-                  courier_name: courierName || 'Sequel',
-                  courier_partner_id: safeForwardCpId,
-                  clickpost_courier_partner_id: safeForwardCpId,
+                  ...(courierName ? { courier_name: courierName } : {}),
+                  ...(safeForwardCpId ? {
+                    courier_partner_id: Number(safeForwardCpId),
+                    clickpost_courier_partner_id: Number(safeForwardCpId),
+                  } : {}),
                   is_rvp: false,
                   isReverse: false,
                   reference_number: referenceNumber || effectiveOrderNum
