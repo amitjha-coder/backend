@@ -18,7 +18,7 @@ const { getCustomerCredits, renderCreditPdf } = require('../lib/ornaverseCredits
 // "Dispatch" by the order-status webhook.
 function isCancelledStatusText(val) {
   const k = String(val || '').trim().toLowerCase();
-  return k === 'cancelled' || k === 'canceled' || k === 'order cancelled' || k === 'order canceled';
+  return k === 'cancelled' || k === 'canceled' || k === 'order cancelled' || k === 'order canceled' || k === 'shipment cancelled' || k === 'shipment canceled';
 }
 
 function mapErpInvoiceDispatchStage(customStatus) {
@@ -717,21 +717,44 @@ async function routes(fastify, options) {
             }
           }
 
-          // Fetch custom order statuses from MongoDB (synced from ERP / WebEngage webhook)
+          // Fetch custom order statuses from MongoDB (synced from ERP / ClickPost / WebEngage)
+          // Match by orderNumber, RVP suffix, documentNo, AND order_workflows.documentNo (same as /orders/:id)
           const orderNumbers = ordersRaw.map(o => o.order_number.toString());
+          const orderIdsNum = ordersRaw.map(o => Number(o.id)).filter(n => !Number.isNaN(n));
           let customStatusesMap = {};
           try {
             const db = fastify.mongo.db;
+            const wfDocToOrderNum = new Map();
+            const wfDocs = await db.collection('order_workflows').find({
+              $or: [
+                { orderNumber: { $in: orderNumbers.concat(orderNumbers.map(n => '#' + n)) } },
+                ...(orderIdsNum.length ? [{ orderId: { $in: orderIdsNum } }] : []),
+              ]
+            }).toArray();
+            const wfDocNos = [];
+            for (const wf of wfDocs) {
+              const num = String(wf.orderNumber || '').replace(/^[#\s]+/, '').trim();
+              if (wf.documentNo && num) {
+                wfDocNos.push(wf.documentNo);
+                wfDocToOrderNum.set(wf.documentNo, num);
+              }
+            }
+
             const customStatuses = await db.collection('order_statuses').find({
               $or: [
-                { orderNumber: { $in: orderNumbers } },
-                { documentNo: { $in: orderNumbers.map(n => '#' + n).concat(orderNumbers) } }
+                { orderNumber: { $in: orderNumbers.concat(orderNumbers.map(n => `${n}RVP`)) } },
+                { documentNo: { $in: orderNumbers.map(n => '#' + n).concat(orderNumbers).concat(wfDocNos) } },
+                { reference_number: { $in: orderNumbers.map(n => `${n}RVP`) } },
               ]
             }).toArray();
 
             customStatuses.forEach(cs => {
-              const num = cs.orderNumber || String(cs.documentNo || "").replace(/^[#\s]+/, '').trim();
-              if (num) customStatusesMap[num] = cs;
+              const fromWf = cs.documentNo ? wfDocToOrderNum.get(cs.documentNo) : null;
+              const rawNum = fromWf || cs.orderNumber || String(cs.documentNo || "").replace(/^[#\s]+/, '').trim();
+              const baseNum = String(rawNum || '').replace(/rvp$/i, '').trim();
+              if (baseNum && (!customStatusesMap[baseNum] || cs.clickpost_status_bucket != null || cs.is_rvp)) {
+                customStatusesMap[baseNum] = cs;
+              }
             });
           } catch (dbErr) {
             console.warn("[Backend /customer/orders] Could not query custom order statuses:", dbErr.message);
@@ -757,6 +780,7 @@ async function routes(fastify, options) {
             const customStatusText = customStatus?.status || customStatus?.reason_status_description;
 
             const normCustom = (customStatusText || "").toLowerCase().replace(/[^a-z0-9]/g, '');
+            const isReverse = Boolean(customStatus?.is_rvp || customStatus?.isReverse || normCustom.includes('rvp') || normCustom.includes('reverse'));
             const invoiceDispatchStage = mapErpInvoiceDispatchStage(customStatus);
             let finalStatus = 'Processing';
             const hasFulfillmentWaybill = Boolean(
@@ -782,6 +806,10 @@ async function routes(fastify, options) {
 
             if (isCancelled) {
               finalStatus = 'Cancelled';
+            } else if (isReverse) {
+              finalStatus = (customStatusText && !isCancelledStatusText(customStatusText))
+                ? customStatusText
+                : 'Return In Transit';
             } else if (
               Number(customStatus?.clickpost_status_bucket) === 6 ||
               customStatus?.status === 'Delivered' ||
@@ -821,25 +849,57 @@ async function routes(fastify, options) {
             const effectiveReasonDesc =
               finalStatus === 'Delivered' && !isDeliveredText(customStatusText)
                 ? 'Delivered'
-                : (customStatusText || null);
+                : (customStatusText && !isCancelledStatusText(customStatusText) ? customStatusText : null);
+
+            // Compute targetDispatchDate from line items so the Orders List matches Order Details
+            let mtoDispatchDate = null;
+            let inStockDispatchDate = null;
+            for (const li of order.line_items || []) {
+              const props = li.properties || [];
+              let shipStr = null;
+              if (Array.isArray(props)) {
+                const sp = props.find((p) => {
+                  const k = (p.name || p.key || '').toLowerCase().replace(/[^a-z]/g, '');
+                  return k.includes('shippingdate') || k.includes('dispatchdate');
+                });
+                if (sp?.value) shipStr = String(sp.value).trim();
+              }
+              if (shipStr) {
+                if (isInsuranceItem(li)) {
+                  if (!inStockDispatchDate) inStockDispatchDate = shipStr;
+                } else {
+                  if (!mtoDispatchDate) mtoDispatchDate = shipStr;
+                }
+              }
+            }
+            const targetDispatchDate = mtoDispatchDate || inStockDispatchDate || null;
 
             return {
               id: order.admin_graphql_api_id,
               orderNumber: orderNumStr,
               customerEmail: order.customer?.email || "",
+              processedAt: order.processed_at,
               date: new Date(order.processed_at).toLocaleDateString('en-IN', {
                 year: 'numeric',
                 month: 'long',
                 day: 'numeric'
               }),
               status: finalStatus,
+              isReverse,
               customStatus: customStatus || null,
               reason_status_description: effectiveReasonDesc,
               erpStatus: customStatus?.reason_status_description || null,
               documentDate: customStatus?.documentDate || null,
+              targetDispatchDate,
               cancelledAt: order.cancelled_at || null,
               cancelReason: order.cancel_reason || null,
               fulfillmentStatus: order.fulfillment_status || (isCancelled ? 'CANCELLED' : 'UNFULFILLED'),
+              fulfillments: (order.fulfillments || []).map((f) => ({
+                id: f.id,
+                status: f.status,
+                shipmentStatus: f.shipment_status || null,
+                trackingNumber: f.tracking_number || (f.tracking_numbers && f.tracking_numbers[0]) || null,
+              })),
               financialStatus: order.financial_status || 'PENDING',
               amount: new Intl.NumberFormat('en-IN', {
                 style: 'currency',
