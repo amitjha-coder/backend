@@ -37,6 +37,26 @@ function mapErpInvoiceDispatchStage(customStatus) {
 
 const CLICKPOST_SECURITY_KEY = process.env.CLICKPOST_SECURITY_KEY || '';
 
+function isDeliveredText(val) {
+  const s = String(val || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (!s) return false;
+  if (/undeliver|notdeliver|deliveryfail|faileddeliver|deliveryattempt|attempteddeliver|outfordeliver|rto/.test(s)) return false;
+  return s === 'delivered' || s.startsWith('delivered') || s.startsWith('shipmentdelivered') || s.includes('successfullydelivered');
+}
+
+function extractCpIdFromUrl(url) {
+  if (!url) return null;
+  try {
+    const u = new URL(String(url));
+    const v = u.searchParams.get('cp_id') || u.searchParams.get('cpId');
+    if (v && /^\d+$/.test(v.trim())) return Number(v.trim());
+  } catch (_) {
+    const m = String(url).match(/[?&]cp_?id=(\d+)/i);
+    if (m) return Number(m[1]);
+  }
+  return null;
+}
+
 function getClickPostTrackingUrl(waybill, cpId, isReverse = false, ref = null) {
   const path = isReverse ? '/en/reverse' : '/en';
   const cpParam = cpId ? `&cp_id=${encodeURIComponent(cpId)}` : '';
@@ -739,20 +759,57 @@ async function routes(fastify, options) {
             const normCustom = (customStatusText || "").toLowerCase().replace(/[^a-z0-9]/g, '');
             const invoiceDispatchStage = mapErpInvoiceDispatchStage(customStatus);
             let finalStatus = 'Processing';
+            const hasFulfillmentWaybill = Boolean(
+              order.fulfillments && order.fulfillments.some((f) => f.tracking_number || (f.tracking_numbers && f.tracking_numbers.length > 0))
+            );
+            const hasCourierTracking = Boolean(
+              hasFulfillmentWaybill ||
+              customStatus?.clickpost_waybill ||
+              customStatus?.waybill ||
+              customStatus?.awb ||
+              customStatus?.clickpost_status_bucket != null ||
+              customStatus?.clickpost_latest_status
+            );
+            const hasShopifyDelivered = Boolean(
+              order.fulfillments && order.fulfillments.some((f) => (f.shipment_status || '').toLowerCase() === 'delivered')
+            );
+            const hasShopifyOutForDelivery = Boolean(
+              order.fulfillments && order.fulfillments.some((f) => (f.shipment_status || '').toLowerCase() === 'out_for_delivery')
+            );
+            const hasShopifyInTransit = Boolean(
+              order.fulfillments && order.fulfillments.some((f) => (f.shipment_status || '').toLowerCase() === 'in_transit')
+            );
+
             if (isCancelled) {
               finalStatus = 'Cancelled';
             } else if (
-              customStatus?.clickpost_status_bucket === 6 ||
+              Number(customStatus?.clickpost_status_bucket) === 6 ||
               customStatus?.status === 'Delivered' ||
-              (normCustom.includes('deliver') && !normCustom.includes('outfordelivery')) ||
-              order.fulfillment_status === 'fulfilled' ||
-              (order.fulfillments && order.fulfillments.some((f) => (f.shipment_status || '').toLowerCase() === 'delivered'))
+              isDeliveredText(customStatusText) ||
+              hasShopifyDelivered ||
+              (order.fulfillment_status === 'fulfilled' && !hasCourierTracking)
             ) {
               finalStatus = 'Delivered';
-            } else if (customStatus?.clickpost_status_bucket === 4 || normCustom.includes('outfordelivery') || normCustom.includes('outfordeliver')) {
+            } else if (
+              Number(customStatus?.clickpost_status_bucket) === 4 ||
+              normCustom.includes('outfordelivery') ||
+              normCustom.includes('outfordeliver') ||
+              hasShopifyOutForDelivery
+            ) {
               finalStatus = 'Out For Delivery';
-            } else if (customStatus?.clickpost_status_bucket === 3 || normCustom.includes('intransit') || normCustom === 'transit') {
+            } else if (
+              Number(customStatus?.clickpost_status_bucket) === 3 ||
+              normCustom.includes('intransit') ||
+              normCustom === 'transit' ||
+              hasShopifyInTransit
+            ) {
               finalStatus = 'In Transit';
+            } else if (
+              Number(customStatus?.clickpost_status_bucket) === 2 ||
+              (order.fulfillment_status === 'fulfilled' && hasCourierTracking) ||
+              hasFulfillmentWaybill
+            ) {
+              finalStatus = 'Dispatch';
             } else if (normCustom === 'pogenerated' || normCustom === 'inprogress') {
               finalStatus = 'Processing';
             } else if (invoiceDispatchStage) {
@@ -760,6 +817,11 @@ async function routes(fastify, options) {
             } else if (customStatusText && !isCancelledStatusText(customStatusText)) {
               finalStatus = customStatusText;
             }
+
+            const effectiveReasonDesc =
+              finalStatus === 'Delivered' && !isDeliveredText(customStatusText)
+                ? 'Delivered'
+                : (customStatusText || null);
 
             return {
               id: order.admin_graphql_api_id,
@@ -772,7 +834,7 @@ async function routes(fastify, options) {
               }),
               status: finalStatus,
               customStatus: customStatus || null,
-              reason_status_description: customStatusText || null,
+              reason_status_description: effectiveReasonDesc,
               erpStatus: customStatus?.reason_status_description || null,
               documentDate: customStatus?.documentDate || null,
               cancelledAt: order.cancelled_at || null,
@@ -997,6 +1059,27 @@ async function routes(fastify, options) {
 
           const invoiceDispatchStage = mapErpInvoiceDispatchStage(customStatus);
           let finalStatus = 'Processing';
+          const hasFulfillmentWaybill = Boolean(
+            orderRaw.fulfillments && orderRaw.fulfillments.some((f) => f.tracking_number || (f.tracking_numbers && f.tracking_numbers.length > 0))
+          );
+          const hasCourierTracking = Boolean(
+            hasFulfillmentWaybill ||
+            customStatus?.clickpost_waybill ||
+            customStatus?.waybill ||
+            customStatus?.awb ||
+            customStatus?.clickpost_status_bucket != null ||
+            customStatus?.clickpost_latest_status
+          );
+          const hasShopifyDelivered = Boolean(
+            orderRaw.fulfillments && orderRaw.fulfillments.some((f) => (f.shipment_status || '').toLowerCase() === 'delivered')
+          );
+          const hasShopifyOutForDelivery = Boolean(
+            orderRaw.fulfillments && orderRaw.fulfillments.some((f) => (f.shipment_status || '').toLowerCase() === 'out_for_delivery')
+          );
+          const hasShopifyInTransit = Boolean(
+            orderRaw.fulfillments && orderRaw.fulfillments.some((f) => (f.shipment_status || '').toLowerCase() === 'in_transit')
+          );
+
           if (isCancelled) {
             finalStatus = 'Cancelled';
           } else if (isReverse) {
@@ -1004,17 +1087,33 @@ async function routes(fastify, options) {
               ? customStatusText
               : 'Return In Transit';
           } else if (
-            customStatus?.clickpost_status_bucket === 6 ||
+            Number(customStatus?.clickpost_status_bucket) === 6 ||
             customStatus?.status === 'Delivered' ||
-            (normCustom.includes('deliver') && !normCustom.includes('outfordelivery')) ||
-            orderRaw.fulfillment_status === 'fulfilled' ||
-            (orderRaw.fulfillments && orderRaw.fulfillments.some((f) => (f.shipment_status || '').toLowerCase() === 'delivered'))
+            isDeliveredText(customStatusText) ||
+            hasShopifyDelivered ||
+            (orderRaw.fulfillment_status === 'fulfilled' && !hasCourierTracking)
           ) {
             finalStatus = 'Delivered';
-          } else if (customStatus?.clickpost_status_bucket === 4 || normCustom.includes('outfordelivery') || normCustom.includes('outfordeliver')) {
+          } else if (
+            Number(customStatus?.clickpost_status_bucket) === 4 ||
+            normCustom.includes('outfordelivery') ||
+            normCustom.includes('outfordeliver') ||
+            hasShopifyOutForDelivery
+          ) {
             finalStatus = 'Out For Delivery';
-          } else if (customStatus?.clickpost_status_bucket === 3 || normCustom.includes('intransit') || normCustom === 'transit') {
+          } else if (
+            Number(customStatus?.clickpost_status_bucket) === 3 ||
+            normCustom.includes('intransit') ||
+            normCustom === 'transit' ||
+            hasShopifyInTransit
+          ) {
             finalStatus = 'In Transit';
+          } else if (
+            Number(customStatus?.clickpost_status_bucket) === 2 ||
+            (orderRaw.fulfillment_status === 'fulfilled' && hasCourierTracking) ||
+            hasFulfillmentWaybill
+          ) {
+            finalStatus = 'Dispatch';
           } else if (normCustom === 'pogenerated' || normCustom === 'inprogress') {
             finalStatus = 'Processing';
           } else if (invoiceDispatchStage) {
@@ -1024,24 +1123,31 @@ async function routes(fastify, options) {
           }
 
           let trackingInfo = null;
-          const cpId = customStatus?.reverse_courier_partner_id || customStatus?.clickpost_courier_partner_id || customStatus?.cp_id || customStatus?.courier_partner_id || (isReverse ? 165 : null);
+          const rawCachedCpId = customStatus?.reverse_courier_partner_id || customStatus?.clickpost_courier_partner_id || customStatus?.cp_id || customStatus?.courier_partner_id || null;
+          const isPoisonedForwardCpId = !isReverse && Number(rawCachedCpId) === 165 && !customStatus?.clickpost_latest_status;
+          const cpId = (!isPoisonedForwardCpId ? rawCachedCpId : null) || (isReverse ? 165 : null);
           if (orderRaw.fulfillments && orderRaw.fulfillments.length > 0) {
             const f = orderRaw.fulfillments[0];
             const wb = f.tracking_number || (f.tracking_numbers && f.tracking_numbers[0]) || "";
-            const fulfillmentCpId = cpId || f.courier_partner_id || null;
+            const urlCpId = extractCpIdFromUrl(f.tracking_url) || (Array.isArray(f.tracking_urls) ? f.tracking_urls.map(extractCpIdFromUrl).find(Boolean) : null);
+            const fulfillmentCpId = urlCpId || cpId || f.courier_partner_id || (String(f.tracking_company || '').toLowerCase().includes('sequel') ? (isReverse ? 165 : 29) : null);
             trackingInfo = {
               waybill: wb,
               courier: f.tracking_company || customStatus?.courier_name || "Bluedart",
-              trackingUrl: getClickPostTrackingUrl(wb, fulfillmentCpId),
+              cp_id: fulfillmentCpId,
+              trackingUrl: getClickPostTrackingUrl(wb, fulfillmentCpId, isReverse),
               status: f.shipment_status || ""
             };
           }
           if (!trackingInfo?.waybill && (customStatus?.reverse_waybill || customStatus?.clickpost_waybill || customStatus?.waybill || customStatus?.awb || customStatus?.awbNo)) {
             const wb = customStatus.reverse_waybill || customStatus.clickpost_waybill || customStatus.waybill || customStatus.awb || customStatus.awbNo;
+            const resolvedCourier = customStatus.reverse_courier_name || customStatus.courier || customStatus.carrier || customStatus.courier_name || (isReverse ? "Sequel Reverse" : "Bluedart");
+            const safeCpId = cpId || (resolvedCourier.toLowerCase().includes('sequel') ? (isReverse ? 165 : 29) : null);
             trackingInfo = {
               waybill: wb,
-              courier: customStatus.reverse_courier_name || customStatus.courier || customStatus.carrier || customStatus.courier_name || (isReverse ? "Sequel Reverse" : "Bluedart"),
-              trackingUrl: customStatus.clickpost_tracking_url || getClickPostTrackingUrl(wb, cpId, isReverse),
+              courier: resolvedCourier,
+              cp_id: safeCpId,
+              trackingUrl: (!isPoisonedForwardCpId && customStatus.clickpost_tracking_url) || getClickPostTrackingUrl(wb, safeCpId, isReverse),
               status: customStatus.status || customStatus.shipment_status || (isReverse ? "In Transit" : ""),
               isReverse,
               is_rvp: isReverse
@@ -1162,6 +1268,11 @@ async function routes(fastify, options) {
             }
           }
 
+          const effectiveReasonDesc =
+            finalStatus === 'Delivered' && !isDeliveredText(customStatusText)
+              ? 'Delivered'
+              : (customStatusText || null);
+
           const order = {
             id: orderRaw.admin_graphql_api_id,
             orderNumber: orderNumStr,
@@ -1171,7 +1282,7 @@ async function routes(fastify, options) {
             cancelReason: orderRaw.cancel_reason || null,
             status: finalStatus,
             customStatus: customStatus || null,
-            reason_status_description: customStatusText || null,
+            reason_status_description: effectiveReasonDesc,
             erpStatus: customStatus?.reason_status_description || null,
             invoice,
             specs,
@@ -1180,15 +1291,18 @@ async function routes(fastify, options) {
             fulfillmentStatus: orderRaw.fulfillment_status || (isCancelled ? 'CANCELLED' : 'UNFULFILLED'),
             fulfillments: (orderRaw.fulfillments || []).map(f => {
               const wb = f.tracking_number || (f.tracking_numbers && f.tracking_numbers[0]) || "";
-              const fulfillmentCpId = cpId || f.courier_partner_id || null;
+              const urlCpId = extractCpIdFromUrl(f.tracking_url) || (Array.isArray(f.tracking_urls) ? f.tracking_urls.map(extractCpIdFromUrl).find(Boolean) : null);
+              const fulfillmentCpId = urlCpId || cpId || f.courier_partner_id || (String(f.tracking_company || '').toLowerCase().includes('sequel') ? (isReverse ? 165 : 29) : null);
               return {
                 id: f.id,
                 status: f.status,
+                shipmentStatus: f.shipment_status || null,
+                updatedAt: f.updated_at || null,
                 trackingCompany: f.tracking_company,
                 trackingNumber: f.tracking_number,
                 trackingNumbers: f.tracking_numbers || (f.tracking_number ? [f.tracking_number] : []),
-                trackingUrl: wb ? getClickPostTrackingUrl(wb, fulfillmentCpId) : f.tracking_url,
-                trackingUrls: wb ? [getClickPostTrackingUrl(wb, fulfillmentCpId)] : (f.tracking_urls || (f.tracking_url ? [f.tracking_url] : []))
+                trackingUrl: wb ? getClickPostTrackingUrl(wb, fulfillmentCpId, isReverse) : f.tracking_url,
+                trackingUrls: wb ? [getClickPostTrackingUrl(wb, fulfillmentCpId, isReverse)] : (f.tracking_urls || (f.tracking_url ? [f.tracking_url] : []))
               };
             }),
             financialStatus: orderRaw.financial_status || 'PENDING',
