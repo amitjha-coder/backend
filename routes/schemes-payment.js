@@ -6,6 +6,8 @@
 
 const crypto = require('crypto');
 const { ornaverseFetch } = require('../lib/ornaverse');
+const { requireCustomer } = require('../lib/customerAuth');
+const { createSchemeInstallments, createRazorpayClient, SchemePayError, COLLECTION } = require('../lib/schemeInstallments');
 
 function toSubunits(amount) {
   const numericAmount = Number(amount || 0);
@@ -48,6 +50,43 @@ function cleanPhone(raw) {
 }
 
 module.exports = async function (fastify) {
+  /**
+   * PAY ONE INSTALLMENT (My Account → Schemes). Signed-in owner only.
+   * GET  /api/schemes/installment/status?enrollment_id=
+   * POST /api/schemes/installment/create-order  { enrollment_id, turn_off_autopay }
+   * POST /api/schemes/installment/verify        { razorpay_order_id, razorpay_payment_id, razorpay_signature }
+   */
+  const razorpayKeys = {
+    keyId: process.env.RAZORPAY_KEY_ID || '',
+    keySecret: process.env.RAZORPAY_KEY_SECRET || '',
+  };
+  const razorpay = createRazorpayClient(razorpayKeys);
+  const installments = createSchemeInstallments({
+    ...razorpayKeys,
+    getCollection: () => fastify.mongo.db.collection(COLLECTION),
+    ornaverse: ornaverseFetch,
+    razorpay,
+    log: fastify.log,
+  });
+  const installmentRoute = (run) => async (request, reply) => {
+    try {
+      return await run(request);
+    } catch (error) {
+      if (error instanceof SchemePayError) {
+        if (error.cause) request.log.error({ err: error.cause }, '[Schemes] installment request failed');
+        return reply.code(error.status).send({ error: error.message, code: error.code });
+      }
+      request.log.error({ err: error }, '[Schemes] installment request failed');
+      return reply.code(500).send({ error: 'Something went wrong. If money was deducted it is safe: please do not pay again and check back in a few minutes.' });
+    }
+  };
+  fastify.get('/installment/status', { onRequest: requireCustomer },
+    installmentRoute((request) => installments.status(request.customer, request.query?.enrollment_id)));
+  fastify.post('/installment/create-order', { onRequest: requireCustomer },
+    installmentRoute((request) => installments.createOrder(request.customer, request.body || {})));
+  fastify.post('/installment/verify', { onRequest: requireCustomer },
+    installmentRoute((request) => installments.verify(request.customer, request.body || {})));
+
   /**
    * ORNAVERSE ROUTES
    */
@@ -446,7 +485,8 @@ module.exports = async function (fastify) {
           state: state || 'N/A',
         },
         payment: {
-          razorpay_subscription_id: razorpay_subscription_id,
+          razorpay_subscription_id: razorpay_subscription_id || null,
+          razorpay_order_id: body.razorpay_order_id || null,
           razorpay_payment_id: razorpay_payment_id,
           monthly_amount: Number(amount),
           tenure_months: 9,
@@ -507,7 +547,52 @@ module.exports = async function (fastify) {
   });
 
   /**
+   * POST /api/schemes/razorpay/enrollment-order
+   * First installment of a new scheme as a one-time payment (website). No autopay: the customer
+   * pays each later month from My Account → Schemes.
+   */
+  fastify.post('/razorpay/enrollment-order', async (request, reply) => {
+    try {
+      const body = request.body || {};
+      const amount = Number(body.amount);
+      const mobile = cleanPhone(body.customer_mobile);
+      if (!Number.isInteger(amount) || amount < 2000 || amount > 19000) {
+        return reply.code(400).send({ error: 'Monthly amount must be between ₹2,000 and ₹19,000' });
+      }
+      if (mobile.length !== 10) return reply.code(400).send({ error: 'Customer mobile is required' });
+
+      const res = await razorpay('POST', '/orders', {
+        amount: toSubunits(amount),
+        currency: 'INR',
+        receipt: `vod_new_${mobile.slice(-4)}_${Date.now().toString(36)}`,
+        notes: { type: 'scheme_enrollment', scheme_type: 'vault_of_dreams', customer_mobile: mobile },
+      });
+      if (!res.ok || !res.data.id) {
+        request.log.error({ razorpayError: res.data }, '[Schemes] enrollment order failed');
+        return reply.code(502).send({ error: res.data?.error?.description || 'Failed to create payment order' });
+      }
+
+      await fastify.mongo.db.collection('scheme_payment_records').insertOne({
+        order_id: res.data.id,
+        mobile,
+        customer_name: body.customer_name || '',
+        expected_amount: amount,
+        tenure: 9,
+        status: 'initiated',
+        created_at: new Date(),
+        updated_at: new Date(),
+      });
+      return { success: true, key_id: razorpayKeys.keyId, order_id: res.data.id, amount: toSubunits(amount), currency: 'INR' };
+    } catch (error) {
+      request.log.error({ err: error.cause || error }, '[Schemes] enrollment order failed');
+      const known = error instanceof SchemePayError;
+      return reply.code(known ? error.status : 500).send({ error: known ? error.message : 'Could not start the payment. Please try again.' });
+    }
+  });
+
+  /**
    * POST /api/schemes/razorpay/subscription
+   * (autopay; still used by the mobile app)
    * Create a Razorpay subscription for the scheme
    * Uses fetch + Basic Auth (same pattern as checkout.js)
    */
@@ -631,6 +716,7 @@ module.exports = async function (fastify) {
       const {
         razorpay_payment_id,
         razorpay_subscription_id,
+        razorpay_order_id, // one-time first installment (website)
         razorpay_signature,
         enrollment_payload // Payload for Ornaverse
       } = body;
@@ -643,9 +729,11 @@ module.exports = async function (fastify) {
       const secret = process.env.RAZORPAY_KEY_SECRET || '';
 
       // 1. Verify Cryptographic Signature
-      const body_str = razorpay_subscription_id
-        ? `${razorpay_payment_id}|${razorpay_subscription_id}`
-        : razorpay_payment_id;
+      const body_str = razorpay_order_id
+        ? `${razorpay_order_id}|${razorpay_payment_id}`
+        : razorpay_subscription_id
+          ? `${razorpay_payment_id}|${razorpay_subscription_id}`
+          : razorpay_payment_id;
 
       const expectedSignature = crypto.createHmac('sha256', secret).update(body_str).digest('hex');
 
@@ -657,7 +745,17 @@ module.exports = async function (fastify) {
       const paymentResponse = await fetch(`https://api.razorpay.com/v1/payments/${razorpay_payment_id}`, {
         headers: { Authorization: `Basic ${Buffer.from(`${keyId}:${secret}`).toString('base64')}` }
       });
-      const { data: paymentData } = await parseRazorpayResponse(paymentResponse);
+      let { data: paymentData } = await parseRazorpayResponse(paymentResponse);
+
+      // An order payment the bank only authorised is refunded unless it is captured.
+      if (razorpay_order_id && paymentResponse.ok && paymentData.status === 'authorized') {
+        const captured = await razorpay('POST', `/payments/${encodeURIComponent(razorpay_payment_id)}/capture`, { amount: paymentData.amount, currency: 'INR' });
+        const latest = captured.ok ? captured : await razorpay('GET', `/payments/${encodeURIComponent(razorpay_payment_id)}`);
+        if (latest.data?.status !== 'captured') {
+          return reply.code(409).send({ error: 'Your payment is still being confirmed. Please do not pay again and contact us.' });
+        }
+        paymentData = latest.data;
+      }
 
       if (!paymentResponse.ok || !['captured', 'authorized'].includes(paymentData.status)) {
         return reply.code(400).send({ error: 'Payment not captured on Razorpay', status: paymentData.status });
@@ -665,7 +763,8 @@ module.exports = async function (fastify) {
 
       // 3. Validate Amount (Paid vs Expected)
       const db = fastify.mongo.db;
-      const record = await db.collection('scheme_payment_records').findOne({ subscription_id: razorpay_subscription_id });
+      const recordFilter = razorpay_order_id ? { order_id: String(razorpay_order_id) } : { subscription_id: razorpay_subscription_id };
+      const record = await db.collection('scheme_payment_records').findOne(recordFilter);
 
       const paidAmount = paymentData.amount / 100; // Subunits to Rupees
 
@@ -699,7 +798,7 @@ module.exports = async function (fastify) {
 
       // 5. Update MongoDB Record
       await db.collection('scheme_payment_records').updateOne(
-        { subscription_id: razorpay_subscription_id },
+        recordFilter,
         {
           $set: {
             status: 'verified',
