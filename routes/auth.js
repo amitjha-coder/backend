@@ -33,6 +33,8 @@ function formatMobile(raw) {
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const PROFILE_TOKEN_TTL_MS = 15 * 60 * 1000;
+// How long a new customer has, after the OTP, to send their name and email.
+const SIGNUP_VERIFIED_TTL_MS = 30 * 60 * 1000;
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
 
 // Shopify's REST errors arrive as raw JSON text. Customers must never see that,
@@ -189,7 +191,7 @@ async function routes(fastify, options) {
 
     await otpCollection.updateOne(
       { mobile: formatted },
-      { $set: { otp, expiresAt, createdAt: new Date() } },
+      { $set: { otp, expiresAt, createdAt: new Date() }, $unset: { signupVerifiedUntil: '' } },
       { upsert: true }
     );
 
@@ -423,8 +425,17 @@ async function routes(fastify, options) {
       return { status: 'PROFILE_REQUIRED', missing, firstName: customer.firstName || '', profileToken };
     }
 
-    // OTP verified, clear it
-    await otpCollection.deleteOne({ _id: record._id });
+    // OTP verified, clear it. A new customer still has to send their name and
+    // email, so remember the number was proved: /register only accepts those.
+    if (customer) {
+      await otpCollection.deleteOne({ _id: record._id });
+    } else {
+      const until = new Date(Date.now() + SIGNUP_VERIFIED_TTL_MS);
+      await otpCollection.updateOne(
+        { _id: record._id },
+        { $unset: { otp: '' }, $set: { signupVerifiedUntil: until, expiresAt: until } }
+      );
+    }
 
     if (customer) {
       try {
@@ -533,6 +544,12 @@ async function routes(fastify, options) {
         }
       }
 
+      // Only a number proved by OTP (verify-otp) can open an account.
+      const proof = await otpCollection.findOne({ mobile: formattedMobile });
+      if (!(proof?.signupVerifiedUntil > new Date())) {
+        return reply.code(403).send({ error: 'Please verify your mobile number with an OTP to continue.', code: 'OTP_REQUIRED' });
+      }
+
       const phoneString = formattedMobile.startsWith('+') ? formattedMobile : `+${formattedMobile}`;
       const defaultPhoneName = (mobile || formattedMobile || "").toString().replace(/^\+91/, "").replace(/^91(?=\d{10})/, "").trim() || phoneString;
 
@@ -568,6 +585,8 @@ async function routes(fastify, options) {
       if (!customer) {
         throw new Error("Failed to create customer in Shopify");
       }
+      // Used once. A rejected attempt (e.g. email already taken) can retry without a new OTP.
+      await otpCollection.deleteOne({ _id: proof._id, signupVerifiedUntil: proof.signupVerifiedUntil });
 
       // Save the generated password to MongoDB so it can be reused in future logins
       await customerCollection.updateOne(
