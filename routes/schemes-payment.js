@@ -50,6 +50,17 @@ function cleanPhone(raw) {
 }
 
 module.exports = async function (fastify) {
+  // Keep raw JSON string so Razorpay webhook HMAC is verified against exact bytes.
+  fastify.addContentTypeParser('application/json', { parseAs: 'string' }, function (req, body, done) {
+    try {
+      req.rawBody = body;
+      done(null, body ? JSON.parse(body) : {});
+    } catch (err) {
+      err.statusCode = 400;
+      done(err, undefined);
+    }
+  });
+
   /**
    * PAY ONE INSTALLMENT (My Account → Schemes). Signed-in owner only.
    * GET  /api/schemes/installment/status?enrollment_id=
@@ -66,6 +77,13 @@ module.exports = async function (fastify) {
     getCollection: () => fastify.mongo.db.collection(COLLECTION),
     ornaverse: ornaverseFetch,
     razorpay,
+    findMobileBySubscription: async (subscriptionId) => {
+      const db = fastify.mongo.db;
+      const rec = await db.collection('scheme_payment_records').findOne({ subscription_id: subscriptionId });
+      if (rec?.mobile || rec?.customer?.mobile) return rec.mobile || rec.customer.mobile;
+      const enr = await db.collection('scheme_enrollments').findOne({ 'payment.razorpay_subscription_id': subscriptionId });
+      return enr?.mobile || '';
+    },
     log: fastify.log,
   });
   const installmentRoute = (run) => async (request, reply) => {
@@ -824,63 +842,102 @@ module.exports = async function (fastify) {
 
   /**
    * POST /api/schemes/razorpay/webhook
-   * Handle Razorpay webhook events
+   * Handle Razorpay webhook events (automatically creates OrnaVerse receipts on subscription.charged)
    */
   fastify.post('/razorpay/webhook', async (request, reply) => {
     try {
       const signature = request.headers['x-razorpay-signature'];
-      const body = JSON.stringify(request.body);
-
+      const rawBody = typeof request.rawBody === 'string' ? request.rawBody : JSON.stringify(request.body || {});
       const secret = process.env.RAZORPAY_WEBHOOK_SECRET || '';
 
       if (!secret) {
-        console.warn('Webhook secret not configured, skipping verification');
-        return reply.send({ success: true });
+        request.log.warn('[Schemes] RAZORPAY_WEBHOOK_SECRET is not configured; refusing webhook');
+        return reply.code(503).send({ error: 'Webhook secret not configured' });
       }
 
-      // Verify webhook signature
-      const expectedSignature = crypto
-        .createHmac('sha256', secret)
-        .update(body)
-        .digest('hex');
-
-      if (expectedSignature !== signature) {
-        console.error('Webhook signature verification failed');
+      const expected = Buffer.from(
+        crypto.createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex')
+      );
+      const given = Buffer.from(String(signature || ''));
+      if (expected.length !== given.length || !crypto.timingSafeEqual(expected, given)) {
+        request.log.warn('[Schemes] Webhook signature verification failed');
         return reply.code(400).send({ error: 'Invalid webhook signature' });
       }
 
-      const event = request.body;
+      const event = request.body || {};
+      const subEntity = event.payload?.subscription?.entity || event.payload?.subscription || null;
+      const payEntity = event.payload?.payment?.entity || event.payload?.payment || null;
+      const subId = subEntity?.id || null;
+      const enrollmentsCol = fastify.mongo?.db?.collection?.('scheme_enrollments');
 
-      // Handle different webhook events
       switch (event.event) {
         case 'subscription.activated':
-          console.log('Subscription activated:', event.payload.subscription.id);
-          // TODO: Update enrollment status to 'active'
+          request.log.info({ subscription_id: subId }, '[Schemes] Subscription activated');
+          if (subId && enrollmentsCol) {
+            await enrollmentsCol.updateOne(
+              { 'payment.razorpay_subscription_id': subId },
+              { $set: { status: 'active', updated_at: new Date() } }
+            ).catch(() => {});
+          }
           break;
 
-        case 'subscription.charged':
-          console.log('Subscription charged:', event.payload.subscription.id);
-          // TODO: Update installments_paid counter
-          break;
+        case 'subscription.charged': {
+          const result = await installments.handleSubscriptionCharged({
+            subscription: subEntity,
+            payment: payEntity,
+          });
+          if (subId && enrollmentsCol && Number(subEntity?.paid_count) > 0) {
+            await enrollmentsCol.updateOne(
+              { 'payment.razorpay_subscription_id': subId },
+              { $set: { installments_paid: Number(subEntity.paid_count), updated_at: new Date() } }
+            ).catch(() => {});
+          }
+          if (result.status === 'processing') {
+            return reply.code(503).send({ success: false, ...result });
+          }
+          return reply.send({ success: true, ...result });
+        }
 
         case 'subscription.failed':
-          console.log('Subscription failed:', event.payload.subscription.id);
-          // TODO: Update enrollment status to 'payment_failed'
+        case 'subscription.halted':
+          request.log.warn({ event: event.event, subscription_id: subId }, '[Schemes] Subscription payment failed/halted');
+          if (subId && enrollmentsCol) {
+            await enrollmentsCol.updateOne(
+              { 'payment.razorpay_subscription_id': subId },
+              { $set: { status: 'payment_failed', updated_at: new Date() } }
+            ).catch(() => {});
+          }
           break;
 
         case 'subscription.completed':
-          console.log('Subscription completed:', event.payload.subscription.id);
-          // TODO: Update enrollment status to 'completed'
+          request.log.info({ subscription_id: subId }, '[Schemes] Subscription completed');
+          if (subId && enrollmentsCol) {
+            await enrollmentsCol.updateOne(
+              { 'payment.razorpay_subscription_id': subId },
+              { $set: { status: 'completed', updated_at: new Date() } }
+            ).catch(() => {});
+          }
+          break;
+
+        case 'subscription.cancelled':
+          request.log.info({ subscription_id: subId }, '[Schemes] Subscription cancelled');
+          if (subId && enrollmentsCol) {
+            await enrollmentsCol.updateOne(
+              { 'payment.razorpay_subscription_id': subId },
+              { $set: { status: 'autopay_cancelled', updated_at: new Date() } }
+            ).catch(() => {});
+          }
           break;
 
         default:
-          console.log('Unknown event:', event.event);
+          request.log.info({ event: event.event }, '[Schemes] Ignored Razorpay webhook event');
       }
 
       return reply.send({ success: true });
     } catch (error) {
-      console.error('Webhook processing error:', error);
-      return reply.code(500).send({
+      request.log.error({ err: error }, '[Schemes] Webhook processing error');
+      const status = error instanceof SchemePayError ? error.status : 500;
+      return reply.code(status).send({
         error: 'Webhook processing failed',
         message: error.message,
       });
