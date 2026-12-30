@@ -318,8 +318,8 @@ async function routes(fastify, options) {
         // Exclude the identified incorrect app
         if (appId === "283870494721") return false;
 
-        // Include storefront app OR Admin/Manual orders (empty appId)
-        return (appId === "307193511937" || appId === "" || appId === "null") && !isCancelled;
+        // Include storefront apps (Headless Storefront API 303992569857 & legacy 307193511937) OR Admin/Manual orders (empty appId)
+        return (appId === "303992569857" || appId === "307193511937" || appId === "" || appId === "null") && !isCancelled;
       });
 
       // Map to the format expected by the frontend

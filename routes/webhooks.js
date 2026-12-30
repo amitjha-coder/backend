@@ -10,6 +10,7 @@ const returnsLib = require('../lib/returns');
 const { sendDgrpEvent } = require('../lib/dgrpEvents');
 const { computeCancellationBreakdown } = require('../lib/dgrpPricing');
 const dgrpDb = require('../lib/dgrpDb');
+const { syncSingleShopifyDgrpOrder } = require('../lib/dgrpShopifySync');
 
 async function routes(fastify, options) {
 
@@ -582,6 +583,27 @@ async function routes(fastify, options) {
       return { success: true, status };
     } catch (err) {
       return reply.code(500).send({ error: err.message });
+    }
+  });
+
+  // POST /api/webhooks/shopify/orders/create
+  // Syncs externally / agent-created Shopify DGRP orders into Postgres `dgrp_plans`
+  fastify.post('/shopify/orders/create', async (request, reply) => {
+    if (!verifyShopifyHmac(request)) {
+      console.warn('[Webhook orders/create] Invalid or missing HMAC signature.');
+      return reply.code(401).send({ error: 'Unauthorized webhook' });
+    }
+
+    reply.code(200).send({ success: true, message: 'Order create webhook received' });
+
+    try {
+      const payload = request.body || {};
+      const res = await syncSingleShopifyDgrpOrder(payload, { isRest: true });
+      if (res.synced) {
+        console.log(`[Webhook orders/create] Synced DGRP order ${payload.name} into dgrp_plans (${res.plan?.plan_code})`);
+      }
+    } catch (err) {
+      console.error('[Webhook orders/create] DGRP sync error:', err);
     }
   });
 
