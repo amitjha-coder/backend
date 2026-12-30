@@ -149,6 +149,24 @@ function resolveOrderStatus(item = {}) {
   return isRTS ? "RTS" : "MTO";
 }
 
+function isPickupOrder({ shippingAddress, deliveryMethod } = {}) {
+  return (
+    deliveryMethod === "pickup" ||
+    shippingAddress?.delivery_method === "pickup" ||
+    Boolean(shippingAddress?.isStore || shippingAddress?.shopifyLocationId || shippingAddress?.storeCode)
+  );
+}
+
+function isStandardRtsDeliveryItem(item = {}, { isFreeGift = false, isPickup = false } = {}) {
+  if (isPickup || isFreeGift) return false;
+  const vId = String(item.variantId || "");
+  if (vId.includes("47753346973914") || vId.includes("47661824082138") || vId.includes("48414958715098")) {
+    return false;
+  }
+  if (/insurance/i.test(String(item.title || ""))) return false;
+  return resolveOrderStatus(item) === "RTS";
+}
+
 function isExpressEligibleLineItem(item = {}, { isFreeGift = false } = {}) {
   if (isFreeGift) return false;
   const vId = String(item.variantId || "");
@@ -224,21 +242,30 @@ function getLineItemExpressMatch(item, expressInfo, { isFreeGift = false } = {})
   return numId ? (expressInfo.byVariantId?.[numId] || null) : null;
 }
 
-function applyExpressToAttributes(attributes = [], expressMatch) {
-  if (!expressMatch) return attributes;
-  const hours = Number(expressMatch.deliveryHours) || 6;
-  const overrides = new Map([["Delivery Type", `${hours}-Hour Delivery`]]);
-  if (expressMatch.store?.code) overrides.set("_Store Code", String(expressMatch.store.code));
-  if (expressMatch.store?.name) overrides.set("_Store Name", String(expressMatch.store.name));
+function applyExpressToAttributes(attributes = [], expressMatch, { item = null, isFreeGift = false, isPickup = false } = {}) {
+  if (expressMatch) {
+    const hours = Number(expressMatch.deliveryHours) || 6;
+    const overrides = new Map([["Delivery Type", `${hours}-Hour Delivery`]]);
+    if (expressMatch.store?.code) overrides.set("_Store Code", String(expressMatch.store.code));
+    if (expressMatch.store?.name) overrides.set("_Store Name", String(expressMatch.store.name));
 
-  const filtered = attributes.filter((attr) => !overrides.has(attr.key));
-  for (const [key, value] of overrides.entries()) {
-    filtered.push({ key, value });
+    const filtered = attributes.filter((attr) => !overrides.has(attr.key));
+    for (const [key, value] of overrides.entries()) {
+      filtered.push({ key, value });
+    }
+    return filtered;
   }
-  return filtered;
+
+  if (item && isStandardRtsDeliveryItem(item, { isFreeGift, isPickup })) {
+    const filtered = attributes.filter((attr) => attr.key !== "Delivery Type");
+    filtered.push({ key: "Delivery Type", value: "24-Hour Delivery" });
+    return filtered;
+  }
+
+  return attributes;
 }
 
-function buildLineItemProperties(item = {}, expressMatch = null) {
+function buildLineItemProperties(item = {}, expressMatch = null, options = {}) {
   const orderStatus = resolveOrderStatus(item);
   const pairs = [
     ["Order Status", orderStatus],
@@ -277,11 +304,15 @@ function buildLineItemProperties(item = {}, expressMatch = null) {
   }
 
   const baseAttrs = [...deduped.entries()].map(([key, value]) => ({ key, value }));
-  return applyExpressToAttributes(baseAttrs, expressMatch);
+  return applyExpressToAttributes(baseAttrs, expressMatch, {
+    item,
+    isFreeGift: Boolean(options.isFreeGift),
+    isPickup: Boolean(options.isPickup),
+  });
 }
 
-function buildRestLineItemProperties(item = {}, expressMatch = null) {
-  return buildLineItemProperties(item, expressMatch).map(({ key, value }) => ({
+function buildRestLineItemProperties(item = {}, expressMatch = null, options = {}) {
+  return buildLineItemProperties(item, expressMatch, options).map(({ key, value }) => ({
     name: key,
     value,
   }));
@@ -695,7 +726,9 @@ async function createPartialCodOrder({
   utm,
   gatewayName = "Razorpay",
   expressDelivery = null,
+  deliveryMethod = null,
 }) {
+  const isPickup = isPickupOrder({ shippingAddress, deliveryMethod });
   const lineItems = (cart?.items || []).map((item) => {
     const isGoldCoin = String(item.variantId || "").includes("47753346973914") || String(item.variantId || "").includes("47661824082138");
     const isSilverPendant = String(item.variantId || "").includes("48414958715098");
@@ -706,7 +739,7 @@ async function createPartialCodOrder({
     const lineItem = {
       quantity: Number(item.quantity || 1),
       price: asMoney(price),
-      properties: buildRestLineItemProperties({ ...item, gclid }, expressMatch),
+      properties: buildRestLineItemProperties({ ...item, gclid }, expressMatch, { isFreeGift, isPickup }),
     };
 
     if (numericVariantId) {
@@ -1295,6 +1328,8 @@ async function prepareCheckoutDraftOrder({ db, body, gatewayTag = "PhonePe" }) {
     deliveryMethod: body?.deliveryMethod,
   });
 
+  const isPickup = isPickupOrder({ shippingAddress, deliveryMethod: body?.deliveryMethod });
+
   const lineItems = cart.items.map(item => {
     const vId = normalizeVariantId(item.variantId);
     const isSilverPendant = isPendantVariant(vId);
@@ -1351,7 +1386,11 @@ async function prepareCheckoutDraftOrder({ db, body, gatewayTag = "PhonePe" }) {
       variantId: item.variantId,
       quantity: Number(item.quantity || 1),
       originalUnitPrice: unitPrice,
-      customAttributes: applyExpressToAttributes([...staticAttributes, ...dynamicAttributes], expressMatch),
+      customAttributes: applyExpressToAttributes([...staticAttributes, ...dynamicAttributes], expressMatch, {
+        item,
+        isFreeGift: isGoldCoin || isSilverPendant,
+        isPickup,
+      }),
       appliedDiscount
     };
   });
@@ -2074,6 +2113,8 @@ async function routes(fastify, options) {
         deliveryMethod: body?.deliveryMethod,
       });
 
+      const isPickup = isPickupOrder({ shippingAddress, deliveryMethod: body?.deliveryMethod });
+
       // Prepare line items
       const lineItems = cart.items.map(item => {
         const vId = normalizeVariantId(item.variantId);
@@ -2121,7 +2162,11 @@ async function routes(fastify, options) {
           }
         }
 
-        const mergedAttrs = applyExpressToAttributes([...staticAttributes, ...dynamicAttributes], expressMatch)
+        const mergedAttrs = applyExpressToAttributes([...staticAttributes, ...dynamicAttributes], expressMatch, {
+          item,
+          isFreeGift: isGoldCoin || isSilverPendant,
+          isPickup,
+        })
           .filter(attr => attr.value !== "" && attr.value !== "0" && attr.value !== "undefined");
 
         const lineItem = {
@@ -2422,6 +2467,7 @@ async function routes(fastify, options) {
           gclid,
           utm,
           expressDelivery,
+          deliveryMethod: body?.deliveryMethod,
         });
 
         if (!partialOrder?.id) {
@@ -2961,6 +3007,7 @@ async function routes(fastify, options) {
               utm: orderRecord.utm || {},
               gatewayName: "PhonePe",
               expressDelivery: phonepeExpress,
+              deliveryMethod: orderRecord.deliveryMethod,
             });
 
             if (!partialOrder?.id) {
