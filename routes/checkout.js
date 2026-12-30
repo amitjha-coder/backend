@@ -8,6 +8,7 @@ const { shopifyAdminFetch, shopifyAdminRestFetch } = require('../lib/shopify');
 const { repriceItems, getFreeGiftOffer, isTierLive, tierTriggerMet, giftLineDiscount } = require('../lib/cartPricing');
 const { createPhonePePayment, getPhonePeOrderStatus } = require('../lib/phonepe');
 const { saveOptiPhoenix } = require('../lib/optiphoenix');
+const { checkExpressDelivery } = require('../lib/expressDelivery');
 
 function toSubunits(amount) {
   const numericAmount = Number(amount || 0);
@@ -148,7 +149,96 @@ function resolveOrderStatus(item = {}) {
   return isRTS ? "RTS" : "MTO";
 }
 
-function buildLineItemProperties(item = {}) {
+function isExpressEligibleLineItem(item = {}, { isFreeGift = false } = {}) {
+  if (isFreeGift) return false;
+  const vId = String(item.variantId || "");
+  if (vId.includes("47753346973914") || vId.includes("47661824082138") || vId.includes("48414958715098")) {
+    return false;
+  }
+  if (/insurance/i.test(String(item.title || ""))) return false;
+  if (String(item.engravingText || item.engraving || item.properties?.EngravingText || "").trim()) {
+    return false;
+  }
+  if (item.properties?._byj_preview) return false;
+  if (resolveOrderStatus(item) !== "RTS") return false;
+  return Boolean(getNumericShopifyId(item.variantId));
+}
+
+async function resolveOrderExpressDelivery(db, { items = [], shippingAddress, deliveryMethod } = {}) {
+  const none = { applicable: false, deliveryHours: null, pincode: null, stores: [], byVariantId: {} };
+  try {
+    if (!db || !Array.isArray(items) || items.length === 0) return none;
+
+    const isPickup =
+      deliveryMethod === "pickup" ||
+      shippingAddress?.delivery_method === "pickup" ||
+      Boolean(shippingAddress?.isStore || shippingAddress?.shopifyLocationId || shippingAddress?.storeCode);
+    if (isPickup) return none;
+
+    const rawPin = String(shippingAddress?.zip || shippingAddress?.pincode || "").replace(/\D/g, "").slice(0, 6);
+    if (!/^\d{6}$/.test(rawPin)) return none;
+
+    const uniqueIds = [
+      ...new Set(
+        items
+          .filter((item) => isExpressEligibleLineItem(item))
+          .map((item) => getNumericShopifyId(item.variantId))
+          .filter(Boolean)
+      ),
+    ];
+    if (!uniqueIds.length) return none;
+
+    const result = await checkExpressDelivery(db, { pincode: rawPin, variantIds: uniqueIds });
+    if (!result?.serviceable || !result?.window?.openNow) return none;
+
+    const hours = Number(result.deliveryHours) || 6;
+    const byVariantId = {};
+    const storeMap = new Map();
+    for (const id of uniqueIds) {
+      const match = result.variants?.[id];
+      if (match?.store) {
+        byVariantId[id] = { deliveryHours: hours, store: match.store };
+        if (match.store.code && !storeMap.has(match.store.code)) {
+          storeMap.set(match.store.code, match.store);
+        }
+      }
+    }
+
+    const applicable = Object.keys(byVariantId).length > 0;
+    return {
+      applicable,
+      deliveryHours: applicable ? hours : null,
+      pincode: applicable ? rawPin : null,
+      stores: [...storeMap.values()],
+      byVariantId,
+    };
+  } catch (err) {
+    console.warn("[Checkout] 6-hour delivery eligibility check skipped:", err.message);
+    return none;
+  }
+}
+
+function getLineItemExpressMatch(item, expressInfo, { isFreeGift = false } = {}) {
+  if (!expressInfo?.applicable || !isExpressEligibleLineItem(item, { isFreeGift })) return null;
+  const numId = getNumericShopifyId(item.variantId);
+  return numId ? (expressInfo.byVariantId?.[numId] || null) : null;
+}
+
+function applyExpressToAttributes(attributes = [], expressMatch) {
+  if (!expressMatch) return attributes;
+  const hours = Number(expressMatch.deliveryHours) || 6;
+  const overrides = new Map([["Delivery Type", `${hours}-Hour Delivery`]]);
+  if (expressMatch.store?.code) overrides.set("_Store Code", String(expressMatch.store.code));
+  if (expressMatch.store?.name) overrides.set("_Store Name", String(expressMatch.store.name));
+
+  const filtered = attributes.filter((attr) => !overrides.has(attr.key));
+  for (const [key, value] of overrides.entries()) {
+    filtered.push({ key, value });
+  }
+  return filtered;
+}
+
+function buildLineItemProperties(item = {}, expressMatch = null) {
   const orderStatus = resolveOrderStatus(item);
   const pairs = [
     ["Order Status", orderStatus],
@@ -174,20 +264,24 @@ function buildLineItemProperties(item = {}) {
 
   if (item.properties && typeof item.properties === 'object') {
     for (const [k, v] of Object.entries(item.properties)) {
+      if (k.startsWith('_byj_preview') || k.startsWith('_byj_charms_json')) continue;
       pairs.push([k, v]);
     }
   }
 
-  return pairs
-    .filter(([, value]) => value !== undefined && value !== null && String(value).trim() !== "")
-    .map(([key, value]) => ({
-      key,
-      value: String(value),
-    }));
+  const deduped = new Map();
+  for (const [key, value] of pairs) {
+    if (value !== undefined && value !== null && String(value).trim() !== "") {
+      deduped.set(key, String(value));
+    }
+  }
+
+  const baseAttrs = [...deduped.entries()].map(([key, value]) => ({ key, value }));
+  return applyExpressToAttributes(baseAttrs, expressMatch);
 }
 
-function buildRestLineItemProperties(item = {}) {
-  return buildLineItemProperties(item).map(({ key, value }) => ({
+function buildRestLineItemProperties(item = {}, expressMatch = null) {
+  return buildLineItemProperties(item, expressMatch).map(({ key, value }) => ({
     name: key,
     value,
   }));
@@ -218,9 +312,17 @@ function buildOrderCustomAttributes({
   gclid,
   utm,
   gatewayName = "Razorpay",
+  expressDelivery = null,
 }) {
   const utms = normalizeUtms(utm);
   const isPhonePe = gatewayName === "PhonePe";
+  const expressHours = expressDelivery?.applicable ? (Number(expressDelivery.deliveryHours) || 6) : null;
+  const expressStoreCodes = expressDelivery?.applicable
+    ? (expressDelivery.stores || []).map((s) => s.code).filter(Boolean).join(", ")
+    : "";
+  const expressStoreNames = expressDelivery?.applicable
+    ? (expressDelivery.stores || []).map((s) => s.name).filter(Boolean).join(", ")
+    : "";
 
   const pairs = [
     ["payment_gateway", paymentMethod?.type === "partial_cod" ? "Partial COD" : gatewayName],
@@ -229,6 +331,12 @@ function buildOrderCustomAttributes({
     ...(isPhonePe ? [
       ["phonepe_merchant_order_id", razorpayOrderId],
       ["phonepe_transaction_id", razorpayPaymentId],
+    ] : []),
+    ...(expressDelivery?.applicable ? [
+      ["delivery_type", `${expressHours}-Hour Delivery`],
+      ["express_delivery_hours", String(expressHours)],
+      ["express_delivery_store_code", expressStoreCodes],
+      ["express_delivery_store_name", expressStoreNames],
     ] : []),
     ["gclid", gclid || ""],
     ...UTM_KEYS.map((key) => [key, utms[key] || ""]),
@@ -265,6 +373,7 @@ function buildRestNoteAttributes({
   gclid,
   utm,
   gatewayName = "Razorpay",
+  expressDelivery = null,
 }) {
   return buildOrderCustomAttributes({
     shippingAddress,
@@ -277,15 +386,23 @@ function buildRestNoteAttributes({
     gclid,
     utm,
     gatewayName,
+    expressDelivery,
   }).map(({ key, value }) => ({
     name: key,
     value,
   }));
 }
 
-function buildOrderNote({ shippingAddress, billingAddress, paymentMethod, gatewayName = "Razorpay" }) {
+function buildOrderNote({ shippingAddress, billingAddress, paymentMethod, gatewayName = "Razorpay", expressDelivery = null }) {
+  const expressHours = expressDelivery?.applicable ? (Number(expressDelivery.deliveryHours) || 6) : null;
+  const expressStoreNames = expressDelivery?.applicable
+    ? (expressDelivery.stores || []).map((s) => s.name).filter(Boolean).join(", ")
+    : "";
   return [
     `Order created via custom ${gatewayName} checkout.`,
+    expressDelivery?.applicable
+      ? `${expressHours}-Hour Delivery${expressStoreNames ? ` (from ${expressStoreNames})` : ""}.`
+      : "",
     paymentMethod?.type === "partial_cod"
       ? `Partial COD: prepaid ${asMoney(paymentMethod.prepaidAmount)}, COD ${asMoney(paymentMethod.codAmount)}.`
       : "",
@@ -577,6 +694,7 @@ async function createPartialCodOrder({
   gclid,
   utm,
   gatewayName = "Razorpay",
+  expressDelivery = null,
 }) {
   const lineItems = (cart?.items || []).map((item) => {
     const isGoldCoin = String(item.variantId || "").includes("47753346973914") || String(item.variantId || "").includes("47661824082138");
@@ -584,10 +702,11 @@ async function createPartialCodOrder({
     const isFreeGift = isGoldCoin || isSilverPendant;
     const numericVariantId = isGoldCoin ? null : getNumericShopifyId(item.variantId);
     const price = isFreeGift ? 0 : Number(item.price || 0);
+    const expressMatch = getLineItemExpressMatch(item, expressDelivery, { isFreeGift });
     const lineItem = {
       quantity: Number(item.quantity || 1),
       price: asMoney(price),
-      properties: buildRestLineItemProperties({ ...item, gclid }),
+      properties: buildRestLineItemProperties({ ...item, gclid }, expressMatch),
     };
 
     if (numericVariantId) {
@@ -640,6 +759,7 @@ async function createPartialCodOrder({
   const tags = [gatewayName, "Partial COD"];
   if (gatewayName === "PhonePe") tags.push("UPI");
   if (nectorPointsUsed > 0) tags.push("nector_redeem");
+  if (expressDelivery?.applicable) tags.push(`${Number(expressDelivery.deliveryHours) || 6}-Hour Delivery`);
 
   const { data } = await shopifyAdminRestFetch(
     "orders.json",
@@ -656,7 +776,7 @@ async function createPartialCodOrder({
           financial_status: "partially_paid",
           currency: "INR",
           tags: tags.join(", "),
-          note: buildOrderNote({ shippingAddress, billingAddress, paymentMethod, gatewayName }),
+          note: buildOrderNote({ shippingAddress, billingAddress, paymentMethod, gatewayName, expressDelivery }),
           note_attributes: buildRestNoteAttributes({
             shippingAddress,
             billingAddress,
@@ -668,6 +788,7 @@ async function createPartialCodOrder({
             gclid,
             utm,
             gatewayName,
+            expressDelivery,
           }),
           line_items: lineItems,
           shipping_address: buildRestMailingAddress(shippingAddress),
@@ -1168,6 +1289,12 @@ async function prepareCheckoutDraftOrder({ db, body, gatewayTag = "PhonePe" }) {
     console.error("Failed to lock secure checkout data:", lockError.message);
   }
 
+  const expressDelivery = await resolveOrderExpressDelivery(db, {
+    items: cart.items,
+    shippingAddress,
+    deliveryMethod: body?.deliveryMethod,
+  });
+
   const lineItems = cart.items.map(item => {
     const vId = normalizeVariantId(item.variantId);
     const isSilverPendant = isPendantVariant(vId);
@@ -1181,6 +1308,7 @@ async function prepareCheckoutDraftOrder({ db, body, gatewayTag = "PhonePe" }) {
     const unitPrice = (price === 0 && originalValue > 0) ? originalValue : price;
 
     const orderStatus = resolveOrderStatus(item);
+    const expressMatch = getLineItemExpressMatch(item, expressDelivery, { isFreeGift: isGoldCoin || isSilverPendant });
 
     const staticAttributes = [
       { key: "Order Status", value: orderStatus },
@@ -1223,7 +1351,7 @@ async function prepareCheckoutDraftOrder({ db, body, gatewayTag = "PhonePe" }) {
       variantId: item.variantId,
       quantity: Number(item.quantity || 1),
       originalUnitPrice: unitPrice,
-      customAttributes: [...staticAttributes, ...dynamicAttributes],
+      customAttributes: applyExpressToAttributes([...staticAttributes, ...dynamicAttributes], expressMatch),
       appliedDiscount
     };
   });
@@ -1264,6 +1392,17 @@ async function prepareCheckoutDraftOrder({ db, body, gatewayTag = "PhonePe" }) {
 
   if (gclid) {
     customAttributes.push({ key: "gclid", value: String(gclid) });
+  }
+
+  if (expressDelivery?.applicable) {
+    const hours = Number(expressDelivery.deliveryHours) || 6;
+    tags.push(`${hours}-Hour Delivery`);
+    customAttributes.push({ key: "delivery_type", value: `${hours}-Hour Delivery` });
+    customAttributes.push({ key: "express_delivery_hours", value: String(hours) });
+    const storeCodes = (expressDelivery.stores || []).map((s) => s.code).filter(Boolean).join(", ");
+    const storeNames = (expressDelivery.stores || []).map((s) => s.name).filter(Boolean).join(", ");
+    if (storeCodes) customAttributes.push({ key: "express_delivery_store_code", value: storeCodes });
+    if (storeNames) customAttributes.push({ key: "express_delivery_store_name", value: storeNames });
   }
 
   for (const [key, value] of Object.entries(utm)) {
@@ -1345,6 +1484,7 @@ async function prepareCheckoutDraftOrder({ db, body, gatewayTag = "PhonePe" }) {
     sessionId,
     gclid,
     utm,
+    expressDelivery,
   };
 }
 
@@ -1928,6 +2068,12 @@ async function routes(fastify, options) {
       // was computed) — reused here rather than fetching Shopify again for
       // the same variant.
 
+      const expressDelivery = await resolveOrderExpressDelivery(db, {
+        items: cart.items,
+        shippingAddress,
+        deliveryMethod: body?.deliveryMethod,
+      });
+
       // Prepare line items
       const lineItems = cart.items.map(item => {
         const vId = normalizeVariantId(item.variantId);
@@ -1942,6 +2088,7 @@ async function routes(fastify, options) {
         const unitPrice = (price === 0 && originalValue > 0) ? originalValue : price;
 
         const orderStatus = resolveOrderStatus(item);
+        const expressMatch = getLineItemExpressMatch(item, expressDelivery, { isFreeGift: isGoldCoin || isSilverPendant });
 
         const staticAttributes = [
           { key: "Order Status", value: orderStatus },
@@ -1951,11 +2098,11 @@ async function routes(fastify, options) {
           { key: "_Making Charges", value: String(item.makingCharges || "") },
           { key: "_Diamond Charges", value: String(item.diamondCharges || "") },
           { key: "_Diamond Total Pcs", value: String(item.diamondTotalPcs || "") },
-          { key: "_Diamond Total Carat", value: Number(item.diamondCarat) > 0 ? String(item.diamondCarat) : "" },
+          { key: "_Diamond Total Carat", value: String(item.diamondCarat || "") },
           { key: "_GST", value: String(item.gst || "") },
           { key: "_Final Price", value: String(item.finalPrice || item.price || "") },
           { key: "_Shipping Date", value: String(item.shippingDate || "") },
-          { key: "Variant Title", value: price === 0 ? "Free Gift" : String(item.variantTitle || "") },
+          { key: "Variant Title", value: isGoldCoin || isSilverPendant ? (eligibleGiftTier?.title || "Free Gift") : String(item.variantTitle || "") },
           { key: "Color", value: String(item.color || "") },
           { key: "Karat", value: String(item.karat || "") },
           { key: "Size", value: String(item.size || "") },
@@ -1974,33 +2121,13 @@ async function routes(fastify, options) {
           }
         }
 
-        const customAttributes = [...staticAttributes, ...dynamicAttributes]
+        const mergedAttrs = applyExpressToAttributes([...staticAttributes, ...dynamicAttributes], expressMatch)
           .filter(attr => attr.value !== "" && attr.value !== "0" && attr.value !== "undefined");
 
         const lineItem = {
           quantity: Number(item.quantity || 1),
           originalUnitPrice: isGoldCoin ? 0 : (isSilverPendant ? String(giftVariantLivePrice || unitPrice || 0) : unitPrice),
-          customAttributes: [
-            { key: "Order Status", value: orderStatus },
-            { key: "_Gold Weight", value: String(item.goldWeight || "") },
-            { key: "_Gold Price", value: String(item.goldPrice || "") },
-            { key: "_Gold Price Per Gram", value: String(item.goldPricePerGram || "") },
-            { key: "_Making Charges", value: String(item.makingCharges || "") },
-            { key: "_Diamond Charges", value: String(item.diamondCharges || "") },
-            { key: "_Diamond Total Pcs", value: String(item.diamondTotalPcs || "") },
-            { key: "_Diamond Total Carat", value: String(item.diamondCarat || "") },
-            { key: "_GST", value: String(item.gst || "") },
-            { key: "_Final Price", value: String(item.finalPrice || item.price || "") },
-            { key: "_Shipping Date", value: String(item.shippingDate || "") },
-            { key: "Variant Title", value: isGoldCoin || isSilverPendant ? (eligibleGiftTier?.title || "Free Gift") : String(item.variantTitle || "") },
-            { key: "Color", value: String(item.color || "") },
-            { key: "Karat", value: String(item.karat || "") },
-            { key: "Size", value: String(item.size || "") },
-            { key: "EngravingText", value: String(item.engravingText || item.engraving || "") },
-            { key: "EngravingFont", value: String(item.engravingFont || "") },
-            { key: "GiftText", value: String(item.giftText || "") },
-            { key: "_gclid", value: String(gclid || "") },
-          ].filter(attr => attr.value !== "" && attr.value !== "0" && attr.value !== "undefined")
+          customAttributes: mergedAttrs,
         };
 
         if (isGoldCoin) {
@@ -2062,6 +2189,17 @@ async function routes(fastify, options) {
 
       if (gclid) {
         customAttributes.push({ key: "gclid", value: String(gclid) });
+      }
+
+      if (expressDelivery?.applicable) {
+        const hours = Number(expressDelivery.deliveryHours) || 6;
+        tags.push(`${hours}-Hour Delivery`);
+        customAttributes.push({ key: "delivery_type", value: `${hours}-Hour Delivery` });
+        customAttributes.push({ key: "express_delivery_hours", value: String(hours) });
+        const storeCodes = (expressDelivery.stores || []).map((s) => s.code).filter(Boolean).join(", ");
+        const storeNames = (expressDelivery.stores || []).map((s) => s.name).filter(Boolean).join(", ");
+        if (storeCodes) customAttributes.push({ key: "express_delivery_store_code", value: storeCodes });
+        if (storeNames) customAttributes.push({ key: "express_delivery_store_name", value: storeNames });
       }
 
       for (const [key, value] of Object.entries(utm)) {
@@ -2264,6 +2402,11 @@ async function routes(fastify, options) {
       console.log(`[Security Check] Final Payment Verification: Type=${paymentMethod.type}, Prepaid=${paymentMethod.prepaidAmount}, COD=${paymentMethod.codAmount}, Total=${paymentMethod.grandTotal}`);
 
       const secureNector = cart?.secureNector || nectorPoints;
+      const expressDelivery = await resolveOrderExpressDelivery(db, {
+        items: cart.items,
+        shippingAddress: body?.shippingAddress,
+        deliveryMethod: body?.deliveryMethod,
+      });
 
       if (paymentMethod.type === "partial_cod") {
         const partialOrder = await createPartialCodOrder({
@@ -2278,6 +2421,7 @@ async function routes(fastify, options) {
           paymentMethod,
           gclid,
           utm,
+          expressDelivery,
         });
 
         if (!partialOrder?.id) {
@@ -2356,6 +2500,9 @@ async function routes(fastify, options) {
       if (secureNector?.coin_value) {
         tags.push("nector_redeem");
       }
+      if (expressDelivery?.applicable) {
+        tags.push(`${Number(expressDelivery.deliveryHours) || 6}-Hour Delivery`);
+      }
 
       await shopifyAdminFetch(`
         mutation draftOrderUpdate($id: ID!, $input: DraftOrderInput!) {
@@ -2373,6 +2520,7 @@ async function routes(fastify, options) {
             shippingAddress: body?.shippingAddress,
             billingAddress: body?.billingAddress,
             paymentMethod,
+            expressDelivery,
           }),
           tags: tags,
           customAttributes: buildOrderCustomAttributes({
@@ -2384,6 +2532,7 @@ async function routes(fastify, options) {
             paymentMethod,
             gclid,
             utm,
+            expressDelivery,
           })
         }
       });
@@ -2553,6 +2702,7 @@ async function routes(fastify, options) {
         sessionId,
         gclid,
         utm,
+        expressDelivery,
       } = await prepareCheckoutDraftOrder({ db, body, gatewayTag: "PhonePe" });
 
       const merchantOrderId = `LCR_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`;
@@ -2610,6 +2760,8 @@ async function routes(fastify, options) {
         },
         gclid,
         utm,
+        deliveryMethod: body?.deliveryMethod || null,
+        expressDelivery: expressDelivery || null,
         status: "PENDING",
         phonepeResponse: phonePeResult,
         createdAt: new Date(),
@@ -2789,6 +2941,12 @@ async function routes(fastify, options) {
               }
             }
 
+            const phonepeExpress = orderRecord.expressDelivery || await resolveOrderExpressDelivery(db, {
+              items: cart?.items || [],
+              shippingAddress: orderRecord.shippingAddress,
+              deliveryMethod: orderRecord.deliveryMethod,
+            });
+
             const partialOrder = await createPartialCodOrder({
               cart,
               customer: orderRecord.customer,
@@ -2802,6 +2960,7 @@ async function routes(fastify, options) {
               gclid: orderRecord.gclid || "",
               utm: orderRecord.utm || {},
               gatewayName: "PhonePe",
+              expressDelivery: phonepeExpress,
             });
 
             if (!partialOrder?.id) {
@@ -2832,9 +2991,17 @@ async function routes(fastify, options) {
             }
           } else {
             // Regular Full UPI (Non-partial) order
+            const phonepeExpress = orderRecord.expressDelivery || await resolveOrderExpressDelivery(db, {
+              items: orderRecord.cart?.items || [],
+              shippingAddress: orderRecord.shippingAddress,
+              deliveryMethod: orderRecord.deliveryMethod,
+            });
             const tags = ["PhonePe", "UPI"];
             if (secureNector?.coin_value) {
               tags.push("nector_redeem");
+            }
+            if (phonepeExpress?.applicable) {
+              tags.push(`${Number(phonepeExpress.deliveryHours) || 6}-Hour Delivery`);
             }
 
             try {
@@ -2855,6 +3022,7 @@ async function routes(fastify, options) {
                     billingAddress: orderRecord.billingAddress,
                     paymentMethod,
                     gatewayName: "PhonePe",
+                    expressDelivery: phonepeExpress,
                   }),
                   tags,
                   customAttributes: buildOrderCustomAttributes({
@@ -2867,6 +3035,7 @@ async function routes(fastify, options) {
                     gclid: orderRecord.gclid || "",
                     utm: orderRecord.utm || {},
                     gatewayName: "PhonePe",
+                    expressDelivery: phonepeExpress,
                   })
                 }
               });
