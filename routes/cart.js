@@ -4,6 +4,7 @@
 
 const { shopifyAdminFetch, shopifyStorefrontFetch } = require('../lib/shopify');
 const { repriceItems, calculateCartTotal, calculateCartQuantity } = require('../lib/cartPricing');
+const { reconcileCartStock } = require('../lib/cartStock');
 const { withoutAppRemoved, clearAppRemoved, toIsoOrNull } = require('../lib/appCartRemovals');
 const { deviceFields } = require('../lib/device');
 
@@ -15,20 +16,25 @@ async function routes(fastify, options) {
   // a rate update between add-to-cart and pay-now shows one total on screen and
   // charges another. Failures here are non-fatal: we serve the stored prices,
   // and the checkout still re-prices before it bills anything.
-  async function repriceCart(cart, { persist = true } = {}) {
-    if (!cart?.items?.length) return { cart, pricesChanged: false };
+  async function repriceCart(cart, { persist = true, freshStock = false } = {}) {
+    if (!cart?.items?.length) return { cart, pricesChanged: false, stockChanged: false, flippedToMto: [] };
 
     try {
-      const { items, changed, activeDiscounts } = await repriceItems(cart.items, {
+      const { items: repricedItems, changed, activeDiscounts } = await repriceItems(cart.items, {
         db: fastify.mongo.db,
         claimedDiscountIds: Array.isArray(cart.claimedDiscountIds) ? cart.claimedDiscountIds : [],
       });
+      const stockCheck = await reconcileCartStock(repricedItems, {
+        db: fastify.mongo.db,
+        fresh: freshStock,
+      });
+      const items = stockCheck.items;
       cart.items = items;
       cart.totalAmount = calculateCartTotal(items);
       cart.totalQuantity = calculateCartQuantity(items);
       cart.activeDiscounts = activeDiscounts;
 
-      if (changed && persist && cart._id) {
+      if ((changed || stockCheck.changed) && persist && cart._id) {
         await collection.updateOne(
           { _id: cart._id },
           {
@@ -42,10 +48,15 @@ async function routes(fastify, options) {
         );
       }
 
-      return { cart, pricesChanged: changed };
+      return {
+        cart,
+        pricesChanged: changed,
+        stockChanged: stockCheck.changed,
+        flippedToMto: stockCheck.flippedToMto || [],
+      };
     } catch (err) {
       console.error('[cart] Repricing failed, serving stored prices:', err.message);
-      return { cart, pricesChanged: false };
+      return { cart, pricesChanged: false, stockChanged: false, flippedToMto: [] };
     }
   }
 
@@ -550,10 +561,13 @@ async function routes(fastify, options) {
 
     const result = cart || { items: [], totalAmount: 0, totalQuantity: 0, context };
 
-    // Re-price before anything reads these numbers — this response is what the
-    // storefront renders as the cart total.
-    const { pricesChanged } = await repriceCart(result);
+    // Re-price and revalidate live store stock before anything reads these numbers —
+    // this response is what the storefront renders as the cart total & dispatch status.
+    const freshStock = request.query.freshStock === '1' || request.query.freshStock === 'true';
+    const { pricesChanged, stockChanged, flippedToMto } = await repriceCart(result, { freshStock });
     result.pricesChanged = pricesChanged;
+    result.stockChanged = stockChanged;
+    if (flippedToMto?.length) result.flippedToMto = flippedToMto;
 
     // SECURITY: Minimize disclosure in the cart items if needed, but usually frontend needs variantId
     // For now, ensure no sensitive MongoDB internal fields are leaked.
@@ -875,11 +889,10 @@ async function routes(fastify, options) {
 
     if (!cart) return { items: [], totalAmount: 0, totalQuantity: 0, pricesChanged: false, context };
 
-    // Entering the checkout flow is the last cheap moment to re-price before a
-    // draft order exists, so the customer sees any rate move here rather than on
-    // the Razorpay sheet. This is the only caller that reports `pricesChanged`
-    // to the UI — the /get that follows will find the prices already settled.
-    const { pricesChanged } = await repriceCart(cart);
+    // Entering the checkout flow is the last cheap moment to re-price and re-check
+    // live store stock before a draft order exists, so the customer sees any rate
+    // or availability move here rather than on the payment sheet.
+    const { pricesChanged, stockChanged, flippedToMto } = await repriceCart(cart, { freshStock: true });
 
     // On checkout start, ensure abandoned cart is fully synced with latest info
     updateAbandonedCart({
@@ -894,6 +907,8 @@ async function routes(fastify, options) {
 
     if (cart._id) delete cart._id;
     cart.pricesChanged = pricesChanged;
+    cart.stockChanged = stockChanged;
+    if (flippedToMto?.length) cart.flippedToMto = flippedToMto;
 
     return cart;
   });

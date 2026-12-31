@@ -18,6 +18,7 @@ const { startDiamondShapeScheduler } = require('./lib/diamondShapeScheduler');
 const { startGemstoneScheduler } = require('./lib/gemstoneScheduler');
 const { startOccasionCouponScheduler } = require('./lib/occasionCouponScheduler');
 const { startDgrpReminderScheduler } = require('./lib/dgrpReminderScheduler');
+const { startClickpostDeliveredScheduler } = require('./lib/clickpostDeliveredScheduler');
 const { getSkuIndex, attachSkuIndexStore, ensureSkuIndexIndexes, skuIndexStatus } = require('./lib/skuIndex');
 const { governorStats } = require('./lib/shopify');
 
@@ -144,6 +145,7 @@ fastify.register(require('./routes/gemstone'), { prefix: '/api/gemstone' });
 fastify.register(require('./routes/productEvents'), { prefix: '/api/products' });
 fastify.register(require('./routes/tracking'), { prefix: '/api/track' });
 fastify.register(require('./routes/clickpost'), { prefix: '/api/clickpost' });
+fastify.register(require('./routes/orderStatus'), { prefix: '/api/order-status' });
 fastify.register(require('./routes/dgrp'), { prefix: '/api/dgrp' });
 fastify.register(require('./routes/exhibition'), { prefix: '/api/exhibition' });
 
@@ -276,6 +278,8 @@ const start = async () => {
     await startOccasionCouponScheduler(fastify);
     // DGRP reminders to WebEngage, daily 10:00 IST (off unless DGRP_REMINDERS_ENABLED=true)
     await startDgrpReminderScheduler(fastify);
+    // ClickPost Delivered -> Shopify + Mongo auto-sync every 30 min (safety net for missed webhooks)
+    startClickpostDeliveredScheduler(fastify.mongo.db, fastify.log);
 
   } catch (err) {
     console.error('❌ STARTUP ERROR');

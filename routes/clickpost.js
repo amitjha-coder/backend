@@ -5,9 +5,8 @@
  */
 
 const { shopifyAdminRestFetch } = require('../lib/shopify');
-const { resolveClickpostEventName, forwardOrderStatusEventToGcp } = require('../lib/clickpostEvents');
+const { resolveClickpostEventName, forwardOrderStatusEventToGcp, forwardDeliveredToGcpShopifySync } = require('../lib/clickpostEvents');
 const { markShopifyOrderDelivered } = require('../lib/shopifyFulfillment');
-const { getClickpostEdd } = require('../lib/clickpostEdd');
 
 // ClickPost status bucket 6 = Delivered. A description alone only counts when it
 // really says delivered — "Undelivered", "Delivery Failed", "Delivery Attempted"
@@ -90,40 +89,6 @@ const KNOWN_ORDER_WAYBILLS = {
 };
 
 async function routes(fastify, options) {
-  // GET /api/clickpost/edd?drop_pincode=400071[&pickup_pincode=400062][&cp_id=5]
-  // Expected Date of Delivery (v2) — cached transit SLA days gated by Lucira's pincode master.
-  fastify.get('/edd', async (request, reply) => {
-    const dropPincode = request.query.drop_pincode || request.query.pincode || '';
-    const pickupPincode = request.query.pickup_pincode || undefined;
-    const cpId = request.query.cp_id || null;
-
-    const cleanDrop = String(dropPincode).replace(/\D/g, '').slice(0, 6);
-    if (!/^\d{6}$/.test(cleanDrop)) {
-      return reply.code(400).send({ success: false, error: 'Valid 6-digit drop_pincode required' });
-    }
-
-    try {
-      const result = await getClickpostEdd(fastify.mongo?.db, {
-        dropPincode: cleanDrop,
-        pickupPincode,
-        cpId,
-      });
-      reply.header('Cache-Control', 'public, max-age=1800');
-      return { success: true, ...result };
-    } catch (err) {
-      request.log.error(err, '[Clickpost EDD] Failed');
-      return {
-        success: true,
-        serviceable: true,
-        eddAvailable: false,
-        reason: 'unavailable',
-        dropPincode: cleanDrop,
-        minDays: null,
-        maxDays: null,
-      };
-    }
-  });
-
   // GET /api/clickpost/track/:orderId
   // Retrieves tracking details and Clickpost order status link (supports forward and reverse RVP shipments)
   fastify.get('/track/:orderId', async (request, reply) => {
@@ -324,6 +289,16 @@ async function routes(fastify, options) {
         return null;
       };
 
+      const isUnmovedOrCancelledTrack = (resObj) => {
+        const ls = resObj?.latest_status;
+        if (!ls) return true;
+        const b = Number(ls.clickpost_status_bucket);
+        const d = String(ls.clickpost_status_description || ls.status || '').toLowerCase();
+        if (b === 8 || /\bcancell?ed\b/.test(d)) return true;
+        if (b === 1 || /pickup\s*(pending|failed|cancel|accepted)|order\s*placed/.test(d)) return true;
+        return false;
+      };
+
       // 4. Query ClickPost Track API (first by waybill if known, then by reference_number)
       if (CLICKPOST_USERNAME && CLICKPOST_KEY) {
         // Step A: By waybill
@@ -331,19 +306,24 @@ async function routes(fastify, options) {
           trackingResult = await fetchByWaybill(waybill);
         }
 
-        // Step B: By reference_number
-        if (!trackingResult) {
+        // Step B: By reference_number (also runs when saved waybill is still unmoved/cancelled,
+        // because orders are frequently rebooked under `orderNumber` or `#orderNumber`).
+        if (!trackingResult || (!isReverse && isUnmovedOrCancelledTrack(trackingResult))) {
           const effectiveOrderNum = shopifyOrderNumber || (cleanId.length < 8 ? cleanId : null) || baseNumber;
           const refCandidates = [];
           if (isReverse) {
-            if (effectiveOrderNum) refCandidates.push(`${effectiveOrderNum}RVP`, effectiveOrderNum);
-            refCandidates.push(cleanId, `${baseNumber}RVP`, baseNumber);
+            if (effectiveOrderNum) refCandidates.push(`${effectiveOrderNum}RVP`, `#${effectiveOrderNum}RVP`, effectiveOrderNum, `#${effectiveOrderNum}`);
+            refCandidates.push(cleanId, `${baseNumber}RVP`, baseNumber, `#${baseNumber}`);
           } else {
-            if (effectiveOrderNum) refCandidates.push(effectiveOrderNum, `${effectiveOrderNum}RVP`);
-            refCandidates.push(cleanId, baseNumber, `${baseNumber}RVP`);
+            if (effectiveOrderNum) refCandidates.push(effectiveOrderNum, `#${effectiveOrderNum}`);
+            refCandidates.push(cleanId, baseNumber, `#${baseNumber}`);
+            if (effectiveOrderNum) refCandidates.push(`${effectiveOrderNum}RVP`);
+            if (baseNumber) refCandidates.push(`${baseNumber}RVP`);
           }
 
           const uniqueRefs = [...new Set(refCandidates.filter(Boolean))];
+          let fallbackHit = trackingResult ? { resObj: trackingResult, ref: referenceNumber, isRvpHit: isReverse } : null;
+
           for (const ref of uniqueRefs) {
             try {
               const cpRefUrl = `https://api.clickpost.in/api/v2/track-order/?username=${encodeURIComponent(CLICKPOST_USERNAME)}&key=${encodeURIComponent(CLICKPOST_KEY)}&reference_number=${encodeURIComponent(ref)}`;
@@ -352,20 +332,32 @@ async function routes(fastify, options) {
               if (cpRefRes.ok && cpRefData?.meta?.success && cpRefData.result) {
                 const resObj = cpRefData.result[ref] || Object.values(cpRefData.result)[0];
                 if (resObj && (resObj.latest_status || resObj.scans?.length || resObj.additional)) {
-                  trackingResult = resObj;
-                  referenceNumber = ref;
                   const foundRvp = Boolean(resObj.additional?.is_rvp || /rvp$/i.test(ref));
-                  if (foundRvp) isReverse = true;
-                  cpId = cpId || resObj.additional?.courier_partner_id || (isReverse ? 165 : 29);
-                  courierName = courierName || resObj.additional?.courier_partner_name || (isReverse ? 'Sequel Reverse' : resObj.courier_name || 'Sequel');
-                  if (resObj.waybill || resObj.additional?.waybill) {
-                    waybill = waybill || resObj.waybill || resObj.additional?.waybill;
+                  if (!isReverse && foundRvp) {
+                    if (!fallbackHit) fallbackHit = { resObj, ref, isRvpHit: true };
+                    continue;
                   }
-                  break;
+                  if (!fallbackHit) fallbackHit = { resObj, ref, isRvpHit: foundRvp };
+                  if (!isUnmovedOrCancelledTrack(resObj)) {
+                    fallbackHit = { resObj, ref, isRvpHit: foundRvp };
+                    break;
+                  }
                 }
               }
             } catch (refErr) {
               console.warn('[Clickpost] reference_number fetch error:', refErr.message);
+            }
+          }
+
+          if (fallbackHit) {
+            const { resObj, ref, isRvpHit } = fallbackHit;
+            trackingResult = resObj;
+            if (ref) referenceNumber = ref;
+            if (isRvpHit) isReverse = true;
+            cpId = resObj.additional?.courier_partner_id || cpId || (isReverse ? 165 : 29);
+            courierName = resObj.additional?.courier_partner_name || resObj.courier_name || courierName || (isReverse ? 'Sequel Reverse' : 'Sequel');
+            if (resObj.waybill || resObj.additional?.waybill) {
+              waybill = resObj.waybill || resObj.additional?.waybill;
             }
           }
         }
@@ -705,6 +697,21 @@ async function routes(fastify, options) {
         };
 
         forwardOrderStatusEventToGcp(gcpPayload);
+
+        // Also notify the dedicated GCP ClickPost -> Shopify Delivered sync service
+        // (loop-safe: skips if the webhook already originated from that service).
+        if (isDelivered && !isRvp && !isShipmentCancelled && payload?.source !== 'gcp-clickpost-shopify-sync') {
+          forwardDeliveredToGcpShopifySync({
+            order_id: orderId || existingRecord?.orderNumber || existingRecord?.documentNo,
+            waybill: waybill || '',
+            courier_name: payload.courier_name || payload.carrier_name || existingRecord?.courier_name || '',
+            tracking_url: existingRecord?.tracking_url || payload.tracking_url || '',
+            status_bucket: 6,
+            status_description: desc || 'Delivered',
+            timestamp: latestStatus?.timestamp || latestStatus?.created_at || payload.timestamp || null,
+            is_rvp: false,
+          });
+        }
       }
     } catch (err) {
       console.error('[Clickpost Webhook] Error processing webhook:', err);

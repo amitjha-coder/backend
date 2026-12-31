@@ -6,6 +6,7 @@
 const crypto = require('crypto');
 const { shopifyAdminFetch, shopifyAdminRestFetch } = require('../lib/shopify');
 const { repriceItems, getFreeGiftOffer, isTierLive, tierTriggerMet, giftLineDiscount } = require('../lib/cartPricing');
+const { reconcileCartStock } = require('../lib/cartStock');
 const { createPhonePePayment, getPhonePeOrderStatus } = require('../lib/phonepe');
 const { saveOptiPhoenix } = require('../lib/optiphoenix');
 const { checkExpressDelivery } = require('../lib/expressDelivery');
@@ -292,6 +293,8 @@ function buildLineItemProperties(item = {}, expressMatch = null, options = {}) {
   if (item.properties && typeof item.properties === 'object') {
     for (const [k, v] of Object.entries(item.properties)) {
       if (k.startsWith('_byj_preview') || k.startsWith('_byj_charms_json')) continue;
+      if (k === 'Order Status' || k === '_Order Status' || k === '_Shipping Date') continue;
+      if (orderStatus === 'MTO' && (k === '_Store Code' || k === '_Store Name' || k === 'Delivery Type')) continue;
       pairs.push([k, v]);
     }
   }
@@ -1020,7 +1023,18 @@ async function prepareCheckoutDraftOrder({ db, body, gatewayTag = "PhonePe" }) {
       skipClaimedDiscounts: claimedDiscountIds.length === 0,
       claimedDiscountIds,
     });
-    cart.items = repricedItems;
+    const stockCheck = await reconcileCartStock(repricedItems, { db, fresh: true });
+    cart.items = stockCheck.items;
+    if (stockCheck.changed) {
+      if (stockCheck.flippedToMto.length) {
+        console.log(`[checkout.js] Live stock check flipped ${stockCheck.flippedToMto.length} item(s) to MTO:`, stockCheck.flippedToMto);
+      }
+      if (stockCheck.reassignedStores.length) {
+        console.log(`[checkout.js] Live stock check reassigned ${stockCheck.reassignedStores.length} item(s):`, stockCheck.reassignedStores);
+      }
+      const targetQuery = userId ? { userId: String(userId) } : { sessionId };
+      await db.collection("carts").updateOne(targetQuery, { $set: { items: cart.items, updatedAt: new Date() } }).catch(() => {});
+    }
 
     // Check Gold Coin Eligibility
     const isGoldCoinOfferDoc = await db.collection("settings").findOne({ key: "free_gift_offer" });
@@ -1370,9 +1384,11 @@ async function prepareCheckoutDraftOrder({ db, body, gatewayTag = "PhonePe" }) {
     const dynamicAttributes = [];
     if (item.properties) {
       for (const [key, val] of Object.entries(item.properties)) {
-        if (val && typeof val === 'string' && !key.startsWith('_byj_preview') && !key.startsWith('_byj_charms_json')) {
-          dynamicAttributes.push({ key, value: String(val) });
-        }
+        if (!val || typeof val !== 'string') continue;
+        if (key.startsWith('_byj_preview') || key.startsWith('_byj_charms_json')) continue;
+        if (key === 'Order Status' || key === '_Order Status' || key === '_Shipping Date') continue;
+        if (orderStatus === 'MTO' && (key === '_Store Code' || key === '_Store Name' || key === 'Delivery Type')) continue;
+        dynamicAttributes.push({ key, value: String(val) });
       }
     }
 
@@ -1750,7 +1766,18 @@ async function routes(fastify, options) {
           db,
           claimedDiscountIds,
         });
-        cart.items = repricedItems;
+        const stockCheck = await reconcileCartStock(repricedItems, { db, fresh: true });
+        cart.items = stockCheck.items;
+        if (stockCheck.changed) {
+          if (stockCheck.flippedToMto.length) {
+            console.log(`[checkout.js] Live stock check (Razorpay) flipped ${stockCheck.flippedToMto.length} item(s) to MTO:`, stockCheck.flippedToMto);
+          }
+          if (stockCheck.reassignedStores.length) {
+            console.log(`[checkout.js] Live stock check (Razorpay) reassigned ${stockCheck.reassignedStores.length} item(s):`, stockCheck.reassignedStores);
+          }
+          const targetQuery = userId ? { userId: String(userId) } : { sessionId };
+          await db.collection("carts").updateOne(targetQuery, { $set: { items: cart.items, updatedAt: new Date() } }).catch(() => {});
+        }
 
         // Fetch Gold Coin settings for validation
         const goldCoinSettings = await db.collection('settings').findOne({ key: 'gold_coin_offer' });
@@ -2156,9 +2183,11 @@ async function routes(fastify, options) {
         const dynamicAttributes = [];
         if (item.properties) {
           for (const [key, val] of Object.entries(item.properties)) {
-            if (val && typeof val === 'string' && !key.startsWith('_byj_preview') && !key.startsWith('_byj_charms_json')) {
-              dynamicAttributes.push({ key, value: String(val) });
-            }
+            if (!val || typeof val !== 'string') continue;
+            if (key.startsWith('_byj_preview') || key.startsWith('_byj_charms_json')) continue;
+            if (key === 'Order Status' || key === '_Order Status' || key === '_Shipping Date') continue;
+            if (orderStatus === 'MTO' && (key === '_Store Code' || key === '_Store Name' || key === 'Delivery Type')) continue;
+            dynamicAttributes.push({ key, value: String(val) });
           }
         }
 
@@ -2425,6 +2454,14 @@ async function routes(fastify, options) {
         if (!cart || !cart.items || cart.items.length === 0) {
           return reply.code(400).send({ error: "Cart is empty or expired. Please add items again." });
         }
+      }
+
+      // Final live store-stock guard on fallback / Partial COD completion path too.
+      try {
+        const completeStockCheck = await reconcileCartStock(cart.items, { db, fresh: true });
+        cart.items = completeStockCheck.items;
+      } catch (stockErr) {
+        console.warn("[Razorpay Complete] Live stock check skipped:", stockErr.message);
       }
 
       // --- SECURITY: RE-VERIFY PAYMENT METHOD ---
