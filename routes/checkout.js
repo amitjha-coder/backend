@@ -2456,6 +2456,14 @@ async function routes(fastify, options) {
         }
       }
 
+      // Final live store-stock guard on fallback / Partial COD completion path too.
+      try {
+        const completeStockCheck = await reconcileCartStock(cart.items, { db, fresh: true });
+        cart.items = completeStockCheck.items;
+      } catch (stockErr) {
+        console.warn("[Razorpay Complete] Live stock check skipped:", stockErr.message);
+      }
+
       // --- SECURITY: RE-VERIFY PAYMENT METHOD ---
       // Re-calculate grand total based on DB cart (locked items) and secure discounts
       const subtotal = cart.items.reduce((acc, item) =>

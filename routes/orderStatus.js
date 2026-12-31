@@ -10,6 +10,7 @@ const { requireDashboardRole } = require('../lib/adminAuth');
 const { RULES_TEXT } = require('../lib/orderStatusRules');
 const { DAY_OPTIONS, getSnapshot, dropSnapshot, pageOf } = require('../lib/orderStatusReport');
 const { markShopifyOrderDelivered } = require('../lib/shopifyFulfillment');
+const { syncDeliveredOrderToMongo } = require('../lib/clickpostDeliveredScheduler');
 
 const rangeOf = (days) => (DAY_OPTIONS.includes(Number(days)) ? Number(days) : 90);
 
@@ -72,6 +73,19 @@ module.exports = async function (fastify) {
     }
     if (!result.ok) return reply.code(409).send({ error: `#${row.orderNumber} was not synced: ${result.skipped}` });
     request.log.info(`[Order Status] #${row.orderNumber} synced to Shopify from the dashboard`);
+
+    try {
+      await syncDeliveredOrderToMongo(fastify.mongo?.db, {
+        orderNumber: row.orderNumber,
+        waybill: row.sync.awb,
+        courierName: row.courierName,
+        deliveredAt: row.courier?.at,
+        shopifySyncResult: result,
+        source: 'order-status-dashboard',
+      });
+    } catch (err) {
+      request.log.warn(`[Order Status] mongo order_statuses sync failed for #${row.orderNumber}: ${err.message}`);
+    }
 
     try {
       await snapshot.refreshOrder(row.orderNumber);
