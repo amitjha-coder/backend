@@ -7,6 +7,7 @@
 const { shopifyAdminRestFetch } = require('../lib/shopify');
 const { resolveClickpostEventName, forwardOrderStatusEventToGcp } = require('../lib/clickpostEvents');
 const { markShopifyOrderDelivered } = require('../lib/shopifyFulfillment');
+const { getClickpostEdd } = require('../lib/clickpostEdd');
 
 // ClickPost status bucket 6 = Delivered. A description alone only counts when it
 // really says delivered — "Undelivered", "Delivery Failed", "Delivery Attempted"
@@ -89,6 +90,40 @@ const KNOWN_ORDER_WAYBILLS = {
 };
 
 async function routes(fastify, options) {
+  // GET /api/clickpost/edd?drop_pincode=400071[&pickup_pincode=400062][&cp_id=5]
+  // Expected Date of Delivery (v2) — cached transit SLA days gated by Lucira's pincode master.
+  fastify.get('/edd', async (request, reply) => {
+    const dropPincode = request.query.drop_pincode || request.query.pincode || '';
+    const pickupPincode = request.query.pickup_pincode || undefined;
+    const cpId = request.query.cp_id || null;
+
+    const cleanDrop = String(dropPincode).replace(/\D/g, '').slice(0, 6);
+    if (!/^\d{6}$/.test(cleanDrop)) {
+      return reply.code(400).send({ success: false, error: 'Valid 6-digit drop_pincode required' });
+    }
+
+    try {
+      const result = await getClickpostEdd(fastify.mongo?.db, {
+        dropPincode: cleanDrop,
+        pickupPincode,
+        cpId,
+      });
+      reply.header('Cache-Control', 'public, max-age=1800');
+      return { success: true, ...result };
+    } catch (err) {
+      request.log.error(err, '[Clickpost EDD] Failed');
+      return {
+        success: true,
+        serviceable: true,
+        eddAvailable: false,
+        reason: 'unavailable',
+        dropPincode: cleanDrop,
+        minDays: null,
+        maxDays: null,
+      };
+    }
+  });
+
   // GET /api/clickpost/track/:orderId
   // Retrieves tracking details and Clickpost order status link (supports forward and reverse RVP shipments)
   fastify.get('/track/:orderId', async (request, reply) => {

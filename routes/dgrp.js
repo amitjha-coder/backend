@@ -19,6 +19,7 @@ const { runDgrpReminders } = require('../lib/dgrpReminders');
 const { requireDashboardRole } = require('../lib/adminAuth');
 const { requireCustomer, ownsPlan } = require('../lib/customerAuth');
 const dgrpDb = require('../lib/dgrpDb');
+const { syncShopifyDgrpOrders } = require('../lib/dgrpShopifySync');
 const {
   priceVariantForDgrp,
   priceMatches,
@@ -1170,6 +1171,9 @@ module.exports = async function (fastify) {
     try {
       if (!dgrpDb.getPool()) return reply.code(500).send({ error: 'Database unavailable' });
 
+      // Pull any agent/store-created Shopify DGRP orders into Postgres (throttled, non-fatal)
+      await syncShopifyDgrpOrders({ logger: request.log });
+
       // Plans of the signed-in customer only (identity from the login token; any mobile, email,
       // user_id or plan in the query string is ignored for access). The page highlights ?plan= itself.
       const rawPlans = await dgrpDb.findPlansForCustomer(request.customer);
@@ -1722,7 +1726,21 @@ module.exports = async function (fastify) {
   fastify.get('/admin/stats', async (request, reply) => {
     try {
       if (!dgrpDb.getPool()) return reply.code(500).send({ error: 'Database unavailable' });
+      const forceSync = request.query?.force === '1' || request.query?.sync === '1';
+      await syncShopifyDgrpOrders({ force: forceSync, logger: request.log });
       return await dgrpDb.getAdminStats(isPlanDefaulted);
+    } catch (error) {
+      request.log.error(error);
+      return reply.code(500).send({ error: error.message });
+    }
+  });
+
+  // POST /api/dgrp/admin/sync-shopify — Manually trigger Shopify -> dgrp_plans sync
+  fastify.post('/admin/sync-shopify', async (request, reply) => {
+    try {
+      if (!dgrpDb.getPool()) return reply.code(500).send({ error: 'Database unavailable' });
+      const result = await syncShopifyDgrpOrders({ force: true, limit: 100, logger: request.log });
+      return { success: true, ...result };
     } catch (error) {
       request.log.error(error);
       return reply.code(500).send({ error: error.message });
@@ -1733,6 +1751,9 @@ module.exports = async function (fastify) {
   fastify.get('/admin/plans', async (request, reply) => {
     try {
       if (!dgrpDb.getPool()) return reply.code(500).send({ error: 'Database unavailable' });
+
+      const forceSync = request.query?.force === '1' || request.query?.sync === '1';
+      await syncShopifyDgrpOrders({ force: forceSync, logger: request.log });
 
       const {
         status,
